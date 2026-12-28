@@ -3,16 +3,173 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import subprocess
+import textwrap
 from typing import Any, Callable
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1080, 1920
 FPS = 30
 
 ProgressCallback = Callable[[float, str], None]
+
+FONT_BOLD_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+]
+FONT_REG_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+
+_EMOJI_STRIP_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = FONT_BOLD_CANDIDATES if bold else FONT_REG_CANDIDATES
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def _sanitize_draw_text(text: str) -> str:
+    """Strip astral emoji glyphs that lack outlines in system TTF fonts so frames never show tofu boxes."""
+    cleaned = _EMOJI_STRIP_RE.sub("", text)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _prebuild_caption_overlays(
+    captions: list[dict[str, Any]] | None,
+    caption_style: str = "cinema",
+) -> list[dict[str, Any]]:
+    """Pre-render each story caption into a crisp RGBA Pillow overlay once for ultra-fast compositing."""
+    if not captions:
+        return []
+
+    if caption_style == "pop":
+        font = _load_font(54, bold=True)
+        wrap_chars = 22
+    elif caption_style == "minimal":
+        font = _load_font(42, bold=False)
+        wrap_chars = 28
+    else:
+        # cinema
+        font = _load_font(46, bold=True)
+        wrap_chars = 26
+
+    overlays: list[dict[str, Any]] = []
+    for cap in captions:
+        raw_text = (cap.get("text") or "").strip()
+        draw_text = _sanitize_draw_text(raw_text)
+        if not draw_text:
+            continue
+        if caption_style == "pop":
+            draw_text = draw_text.upper()
+
+        lines = textwrap.wrap(draw_text, width=wrap_chars)[:3]
+        if not lines:
+            continue
+
+        # Measure multiline block
+        dummy = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+        line_metrics = []
+        max_w = 0
+        total_h = 0
+        line_gap = 12
+        for ln in lines:
+            bbox = dummy.textbbox((0, 0), ln, font=font, stroke_width=3 if caption_style == "pop" else 0)
+            lw = bbox[2] - bbox[0]
+            lh = bbox[3] - bbox[1]
+            line_metrics.append((ln, lw, lh, bbox[1]))
+            max_w = max(max_w, lw)
+            total_h += lh
+        total_h += line_gap * (len(lines) - 1)
+
+        pad_x = 34 if caption_style != "pop" else 24
+        pad_y = 22 if caption_style != "pop" else 18
+        box_w = min(W - 80, max_w + pad_x * 2)
+        box_h = total_h + pad_y * 2 + 12
+
+        canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+
+        if caption_style == "cinema":
+            draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=18, fill=(10, 10, 14, 152))
+            draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=18, outline=(244, 241, 234, 42), width=2)
+        elif caption_style == "minimal":
+            draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=24, fill=(14, 14, 18, 132))
+        elif caption_style == "pop":
+            # Subtle warm cinema-amber accent underline bar
+            bar_w = min(140, max(64, box_w // 4))
+            bx = (box_w - bar_w) // 2
+            draw.rounded_rectangle([(bx, box_h - 8), (bx + bar_w, box_h - 2)], radius=3, fill=(230, 162, 60, 235))
+
+        cur_y = pad_y
+        for ln, lw, lh, top_off in line_metrics:
+            tx = (box_w - lw) // 2
+            ty = cur_y - top_off
+            if caption_style == "pop":
+                draw.text((tx, ty + 3), ln, font=font, fill=(0, 0, 0, 190), stroke_width=4, stroke_fill=(0, 0, 0, 220))
+                draw.text((tx, ty), ln, font=font, fill=(255, 252, 245, 255), stroke_width=3, stroke_fill=(12, 12, 16, 245))
+            else:
+                draw.text((tx, ty + 2), ln, font=font, fill=(0, 0, 0, 165))
+                draw.text((tx, ty), ln, font=font, fill=(248, 246, 240, 255))
+            cur_y += lh + line_gap
+
+        rgba = np.array(canvas)
+        bgr = rgba[:, :, [2, 1, 0]].astype(np.float32)
+        alpha = (rgba[:, :, 3:4].astype(np.float32)) / 255.0
+
+        overlays.append({
+            "t_start": float(cap["t_start"]),
+            "t_end": float(cap["t_end"]),
+            "bgr": bgr,
+            "alpha": alpha,
+            "w": box_w,
+            "h": box_h,
+        })
+    return overlays
+
+
+def _composite_caption(frame_bgr: np.ndarray, t_sec: float, overlays: list[dict[str, Any]]) -> np.ndarray:
+    """Alpha-blend active beat-timed caption safely at y=74% (above Instagram Reels bottom UI)."""
+    if not overlays:
+        return frame_bgr
+    for ov in overlays:
+        ts, te = ov["t_start"], ov["t_end"]
+        if ts <= t_sec <= te:
+            fade_in = min(1.0, (t_sec - ts) / 0.16)
+            fade_out = min(1.0, (te - t_sec) / 0.14)
+            opacity = max(0.0, min(fade_in, fade_out))
+            if opacity <= 0.01:
+                continue
+            # Subtle upward slide-in (14px -> 0px) on entry
+            slide_y = int(round((1.0 - fade_in) * 14.0))
+            bw, bh = ov["w"], ov["h"]
+            x1 = (W - bw) // 2
+            y1 = int(H * 0.75) - bh // 2 + slide_y
+            y1 = max(80, min(H - bh - 120, y1))
+            roi = frame_bgr[y1 : y1 + bh, x1 : x1 + bw].astype(np.float32)
+            a = ov["alpha"] * opacity
+            blended = roi * (1.0 - a) + ov["bgr"] * a
+            out = frame_bgr.copy()
+            out[y1 : y1 + bh, x1 : x1 + bw] = np.clip(blended, 0, 255).astype(np.uint8)
+            return out
+    return frame_bgr
 
 
 def _build_vignette_mask(w: int, h: int, strength: float = 0.20) -> np.ndarray:
@@ -271,13 +428,16 @@ def render_reel(
     out_video: str,
     out_storyboard: str,
     grade: str = "cinematic",
+    captions: list[dict[str, Any]] | None = None,
+    caption_style: str = "cinema",
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Render the beat-synced 1080x1920 vertical reel and visual storyboard JPEG."""
+    """Render the beat-synced 1080x1920 vertical reel, optional story captions, and visual storyboard JPEG."""
     os.makedirs(os.path.dirname(out_video), exist_ok=True)
     total_dur = float(timeline[-1]["t_end"])
     total_frames = int(round(total_dur * FPS))
     fade_out_start = max(0.5, total_dur - 0.85)
+    caption_overlays = _prebuild_caption_overlays(captions, caption_style=caption_style)
 
     ffmpeg_cmd = [
         "ffmpeg", "-y", "-loglevel", "warning",
@@ -352,6 +512,8 @@ def render_reel(
 
             warped = _fit_cover_zoom(frames[k], zoom=zoom, focus_y=focus_y)
             graded = _color_grade(warped, grade=grade, flash_alpha=flash_alpha, fade_mult=fade_mult)
+            if caption_overlays:
+                graded = _composite_caption(graded, global_frame / FPS, caption_overlays)
             if k == mid_k:
                 thumbs.append((seg, cv2.resize(graded, (162, 288))))
 

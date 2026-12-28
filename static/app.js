@@ -22,6 +22,9 @@ const state = {
   sourceMode: "urls", // "urls" | "person"
   selectedSong: null, // { title, artist, album, artwork, preview_url, uploaded_audio_path }
   discoveredItems: [], // [{ url, platform, id, title, checked }]
+  captionStory: [], // [{ index, beat_label, t_start, t_end, text }]
+  captionVariation: 0,
+  ytHasCookies: false,
   jobs: [],
   activeJobId: null,
   pollTimer: null,
@@ -349,6 +352,13 @@ async function submitJob() {
     }
   }
 
+  const enableCaptions = $("enableCaptionsToggle")?.checked || false;
+  const sampleCaption = $("sampleCaptionInput")?.value.trim() || "";
+  if (enableCaptions && !sampleCaption && !state.captionStory.length) {
+    showFormError("Enter a sample caption (or disable 'Burn onto reel').");
+    return;
+  }
+
   const payload = {
     title: $("reelTitleInput").value.trim(),
     song_query: songQuery,
@@ -360,12 +370,17 @@ async function submitJob() {
     uploaded_audio_path: state.selectedSong?.uploaded_audio_path || "",
     urls,
     person_name: personName,
-    platforms: platforms.length ? platforms : ["instagram", "youtube"],
+    platforms: platforms.length ? platforms : ["instagram"],
     max_items: parseInt($("discoverCountSelect").value, 10) || 12,
     pacing: $("pacingSelect").value,
     grade: $("gradeSelect").value,
     pace_seconds: parseInt($("paceSecondsInput").value, 10) || 10,
     max_retries: parseInt($("maxRetriesInput").value, 10) || 5,
+    same_person_lock: $("samePersonLockToggle")?.checked ?? true,
+    enable_captions: enableCaptions,
+    sample_caption: sampleCaption,
+    caption_style: $("captionStyleSelect")?.value || "cinema",
+    custom_captions: enableCaptions ? state.captionStory : [],
   };
 
   const btn = $("generateReelBtn");
@@ -604,10 +619,130 @@ function switchDetailTab(which) {
   $("detailLogs").classList.toggle("hidden", which !== "logs");
 }
 
+/* ---------------- Story Captions & YouTube Cookies ---------------- */
+
+async function loadYoutubeStatus() {
+  try {
+    const data = await safeFetchJson("/api/youtube/status");
+    state.ytHasCookies = Boolean(data.has_cookies);
+    updateYoutubeCookiesUi();
+  } catch {
+    // ignore
+  }
+}
+
+function updateYoutubeCookiesUi() {
+  const status = $("ytCookiesStatus");
+  const clearBtn = $("ytCookiesClearBtn");
+  const ytCb = $("platYoutube");
+  if (!status) return;
+  if (state.ytHasCookies) {
+    status.textContent = "YouTube cookies.txt active — YouTube Shorts & Video downloads enabled.";
+    status.style.color = "var(--sage)";
+    clearBtn?.classList.remove("hidden");
+    if (ytCb) ytCb.checked = true;
+  } else {
+    status.textContent = "YouTube on cloud IPs needs cookies.txt (or run locally). Auto-backfills IG if blocked.";
+    status.style.color = "";
+    clearBtn?.classList.add("hidden");
+  }
+}
+
+async function handleYtCookiesUpload(ev) {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    await safeFetchJson("/api/youtube/cookies", { method: "POST", body: fd });
+    state.ytHasCookies = true;
+    updateYoutubeCookiesUi();
+  } catch (err) {
+    showFormError(`YouTube cookies upload failed: ${err.message}`);
+  } finally {
+    ev.target.value = "";
+  }
+}
+
+async function handleYtCookiesClear() {
+  try {
+    await safeFetchJson("/api/youtube/cookies", { method: "DELETE" });
+    state.ytHasCookies = false;
+    updateYoutubeCookiesUi();
+  } catch (err) {
+    showFormError(err.message);
+  }
+}
+
+async function generateStoryPreview(incrementVariation = false) {
+  const sample = $("sampleCaptionInput").value.trim();
+  if (!sample) {
+    showFormError("Type a sample caption first to generate a matching story.");
+    return;
+  }
+  hideFormError();
+  if (incrementVariation) state.captionVariation += 1;
+  else state.captionVariation = 0;
+
+  const btn = $("generateCaptionsBtn");
+  btn.disabled = true;
+  btn.textContent = "Writing...";
+  try {
+    const data = await safeFetchJson("/api/captions/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sample_caption: sample,
+        person_name: $("personNameInput")?.value.trim() || "",
+        song_title: state.selectedSong?.title || $("songSearchInput")?.value.trim() || "",
+        variation: state.captionVariation,
+      }),
+    });
+    state.captionStory = data.captions || [];
+    const badge = $("captionToneBadge");
+    if (data.style?.tone && badge) {
+      badge.textContent = `TONE: ${data.style.tone.toUpperCase()}`;
+      badge.classList.remove("hidden");
+    }
+    $("regenCaptionsBtn")?.classList.remove("hidden");
+    renderCaptionStoryEditor();
+  } catch (err) {
+    showFormError(`Caption generator error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate Story";
+  }
+}
+
+function renderCaptionStoryEditor() {
+  const list = $("captionStoryList");
+  if (!list) return;
+  if (!state.captionStory.length) {
+    list.classList.add("hidden");
+    return;
+  }
+  list.classList.remove("hidden");
+  list.innerHTML = "";
+  state.captionStory.forEach((cap, idx) => {
+    const row = document.createElement("div");
+    row.className = "caption-line-row";
+    row.innerHTML = `
+      <span class="caption-beat-tag">${escapeHtml(cap.beat_label)}</span>
+      <input type="text" value="${escapeHtml(cap.text)}" aria-label="Caption line ${idx + 1}" />
+    `;
+    const inp = row.querySelector("input");
+    inp.addEventListener("input", () => {
+      state.captionStory[idx].text = inp.value;
+    });
+    list.appendChild(row);
+  });
+}
+
 /* ---------------- Wire Event Listeners ---------------- */
 
 document.addEventListener("DOMContentLoaded", () => {
   loadCuratedSongs();
+  loadYoutubeStatus();
   refreshJobs();
 
   $("songSearchBtn").addEventListener("click", () => runSongSearch());
@@ -654,6 +789,23 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   $("personNameInput").addEventListener("input", updateRenderSummary);
+
+  $("ytCookiesUpload")?.addEventListener("change", handleYtCookiesUpload);
+  $("ytCookiesClearBtn")?.addEventListener("click", handleYtCookiesClear);
+
+  $("enableCaptionsToggle")?.addEventListener("change", (e) => {
+    const on = e.target.checked;
+    $("captionsBody")?.classList.toggle("hidden", !on);
+    $("captionsHint")?.classList.toggle("hidden", on);
+  });
+  $("generateCaptionsBtn")?.addEventListener("click", () => generateStoryPreview(false));
+  $("regenCaptionsBtn")?.addEventListener("click", () => generateStoryPreview(true));
+  $("sampleCaptionInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      generateStoryPreview(false);
+    }
+  });
 
   $("generateReelBtn").addEventListener("click", submitJob);
 

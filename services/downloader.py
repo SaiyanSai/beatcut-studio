@@ -1,4 +1,4 @@
-"""Resilient media downloader with rate-limit pacing, Retry-After handling, exponential backoff, and local cache."""
+"""Resilient media downloader with rate-limit pacing, Retry-After handling, exponential backoff, YouTube cookies support, and local cache."""
 from __future__ import annotations
 
 import base64
@@ -22,7 +22,6 @@ INSTASAVE_HEADERS = {
     "Origin": "https://instasave.website",
     "Referer": "https://instasave.website/",
 }
-
 
 LogCallback = Callable[[str, str], None]
 
@@ -135,13 +134,11 @@ def download_instagram_item(
 ) -> dict[str, Any]:
     """Download an Instagram reel or carousel post, using cache if already downloaded."""
     os.makedirs(cache_dir, exist_ok=True)
-    # Reuse any previously cached files for this shortcode (including from pragya_reel/raw!)
     cached = sorted(
         p for p in glob.glob(os.path.join(cache_dir, f"*_{shortcode}*"))
         if os.path.getsize(p) > 10_000
     )
     if not cached:
-        # Also check pre-downloaded pragya_reel cache so re-runs of those URLs are instant
         legacy = sorted(
             p for p in glob.glob(f"/home/antigravity/pragya_reel/raw/*_{shortcode}*")
             if os.path.getsize(p) > 10_000
@@ -159,7 +156,6 @@ def download_instagram_item(
         return {"url": url, "platform": "instagram", "id": shortcode, "files": [], "cached": False, "error": "Failed after retries"}
 
     saved: list[str] = []
-    # Cap carousel downloads to top 6 items to stay crisp and fast
     for j, (dl_url, ext) in enumerate(links[:8], 1):
         suffix = f"_{j:02d}" if len(links) > 1 else ""
         dest = os.path.join(cache_dir, f"ig_{shortcode}{suffix}{ext}")
@@ -181,14 +177,39 @@ def download_instagram_item(
     }
 
 
+def _trim_video_if_long(path: str, max_seconds: float = 65.0) -> str:
+    """Trim very long YouTube videos to the first max_seconds cleanly without re-encoding."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+            timeout=10,
+        ).decode().strip()
+        dur = float(out or 0)
+        if dur > max_seconds + 5.0:
+            trimmed = os.path.splitext(path)[0] + "_trim.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-t", f"{max_seconds:.1f}", "-c", "copy", trimmed],
+                check=True,
+                timeout=30,
+            )
+            os.replace(trimmed, path)
+    except Exception:
+        pass
+    return path
+
+
 def download_youtube_item(
     url: str,
     video_id: str,
     cache_dir: str,
-    max_retries: int = 3,
+    max_retries: int = 2,
+    cookies_path: str | None = None,
     on_log: LogCallback | None = None,
 ) -> dict[str, Any]:
-    """Download a YouTube video/short with yt-dlp --js-runtimes node + retry + format fallback."""
+    """
+    Download a YouTube video/short with yt-dlp --js-runtimes node, optional cookies.txt,
+    format fallbacks, and fast cloud-IP 403/bot-check detection.
+    """
     os.makedirs(cache_dir, exist_ok=True)
     cached = sorted(
         p for p in glob.glob(os.path.join(cache_dir, f"yt_{video_id}.*"))
@@ -199,41 +220,86 @@ def download_youtube_item(
             on_log("cache", f"Cache hit for YouTube {video_id}")
         return {"url": url, "platform": "youtube", "id": video_id, "files": cached, "cached": True, "error": None}
 
+    effective_cookies = cookies_path or os.environ.get("YT_COOKIES_FILE", "").strip()
+    if effective_cookies and not os.path.exists(effective_cookies):
+        effective_cookies = ""
+
     out_tmpl = os.path.join(cache_dir, f"yt_{video_id}.%(ext)s")
-    format_selectors = [
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]",
-        "best[ext=mp4]/best",
+    attempts = [
+        ("bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]", None),
+        ("best[ext=mp4]/18/best", "tv_embedded"),
     ]
     last_err = "Download failed"
-    for attempt in range(1, max_retries + 1):
-        fmt = format_selectors[min(attempt - 1, len(format_selectors) - 1)]
+    blocked_by_yt = False
+
+    for attempt_idx in range(min(max_retries, len(attempts))):
+        fmt, client = attempts[attempt_idx]
+        # Clean up any failed partials before retry
+        for stale in glob.glob(os.path.join(cache_dir, f"yt_{video_id}.*")):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+
         cmd = [
             "yt-dlp",
             "--js-runtimes", "node",
             "-f", fmt,
             "--merge-output-format", "mp4",
-            "--download-sections", "*0:00-0:45",
             "--no-playlist",
-            "--retries", "2",
-            "--fragment-retries", "2",
+            "--retries", "1",
+            "--fragment-retries", "1",
+            "--socket-timeout", "15",
             "-o", out_tmpl,
-            url,
         ]
+        if client:
+            cmd.extend(["--extractor-args", f"youtube:player_client={client}"])
+        if effective_cookies:
+            cmd.extend(["--cookies", effective_cookies])
+        cmd.append(url)
+
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
             files = sorted(
                 p for p in glob.glob(os.path.join(cache_dir, f"yt_{video_id}.*"))
                 if os.path.getsize(p) > 50_000 and not p.endswith(".part")
             )
             if proc.returncode == 0 and files:
+                _trim_video_if_long(files[0])
                 return {"url": url, "platform": "youtube", "id": video_id, "files": files, "cached": False, "error": None}
-            last_err = (proc.stderr or proc.stdout or "yt-dlp failed").strip().splitlines()[-1][:160]
+
+            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            low = combined.lower()
+            if "sign in to confirm" in low or "not a bot" in low or "http error 403" in low:
+                blocked_by_yt = True
+                if not effective_cookies:
+                    last_err = (
+                        "YouTube blocked cloud IP (403/bot-check) — upload YouTube cookies.txt "
+                        "in Settings or run BeatCut Studio locally"
+                    )
+                    if on_log:
+                        on_log("warn", f"YouTube {video_id}: {last_err}")
+                    break  # Fail fast instead of hanging; allows IG backfill immediately!
+                else:
+                    last_err = "YouTube returned 403/bot-check (cookies.txt may be expired)"
+            else:
+                lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+                last_err = (lines[-1] if lines else "yt-dlp failed")[:160]
+
             if on_log:
-                on_log("retry", f"YouTube {video_id} attempt {attempt}/{max_retries} failed ({last_err})")
+                on_log("retry", f"YouTube {video_id} attempt {attempt_idx + 1} failed ({last_err})")
         except subprocess.TimeoutExpired:
             last_err = "Download timed out"
             if on_log:
-                on_log("retry", f"YouTube {video_id} attempt {attempt}/{max_retries} timed out")
-        time.sleep(3.0 * attempt)
+                on_log("retry", f"YouTube {video_id} attempt {attempt_idx + 1} timed out")
+        time.sleep(2.0)
 
-    return {"url": url, "platform": "youtube", "id": video_id, "files": [], "cached": False, "error": last_err}
+    return {
+        "url": url,
+        "platform": "youtube",
+        "id": video_id,
+        "files": [],
+        "cached": False,
+        "blocked": blocked_by_yt,
+        "error": last_err,
+    }

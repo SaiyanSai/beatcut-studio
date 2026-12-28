@@ -5,8 +5,9 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime caches & generated reels
+# Runtime caches, models & generated reels
 data/
+models/*.onnx
 *.mp4
 *.mov
 *.wav

@@ -8,9 +8,11 @@ Automated beat-synced **9:16 vertical reel generator** (`1080×1920 @ 30 fps`). 
 - **Dual Media Discovery:**
   - **Paste URLs:** Extracts Instagram Reels/Posts and YouTube Videos/Shorts (numbered lists supported).
   - **Find by Person:** Searches Instagram Reels (DuckDuckGo Lite/HTML) and YouTube Shorts (`yt-dlp` relevance-filtered) so you can cherry-pick clips or launch automatically.
-- **Rate-Limit Guard & Resilience:** Configurable polite cooldown between Instagram fetches, `Retry-After` handling, exponential backoff with jitter on HTTP `429`/`5xx`, and local media/audio caching.
+- **Automatic Same-Person Face Lock (`YuNet + SFace`):** Extracts face embeddings across all clips, finds the dominant person cluster, filters out clips showing a different person, and prioritizes timestamps where that person's face is clearly framed.
+- **Continuous Story Captions:** Give a single sample caption and BeatCut Studio detects its tone, casing, POV style, and vibe (hype, romantic, savage, playful, Tanglish, or cinematic), generates a continuous multi-beat caption story synced to your track's drops, lets you edit every line, and burns them cleanly onto the 1080×1920 video.
+- **Rate-Limit Guard & YouTube Cookies Support:** Configurable polite cooldown between Instagram fetches, `Retry-After` handling, exponential backoff with jitter on HTTP `429`/`5xx`, local caching, optional `cookies.txt` upload for YouTube on cloud IPs, and automatic Instagram backfill if YouTube is rate-limited.
 - **Frame-Accurate Beat-Synced Rendering:** Auto-crops letterboxes, pairs major musical drops with high-energy dance/action shots + warm flash transitions and beat-reactive zoom punches, turns photo carousels into 1-beat Ken Burns bursts, and masters audio at `-14 LUFS`.
-- **Mobile-Optimized Studio UI:** Responsive darkroom NLE interface tuned for both desktop and compact iPhone screens (`375px` viewport, safe-area insets, and native 9:16 playback).
+- **Mobile-Optimized Studio UI:** Responsive darkroom NLE interface tuned for both desktop and iPhone 13 mini (`375×812` viewport, safe-area insets, bottom dock, and native 9:16 playback).
 
 ---
 

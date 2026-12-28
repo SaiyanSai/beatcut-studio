@@ -17,8 +17,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from services.analyzer import analyze_media_file
-from services.discovery import discover_by_person, parse_urls_from_text
+from services.captions import generate_story_captions
+from services.discovery import discover_by_person, discover_instagram_reels, parse_urls_from_text
 from services.downloader import download_instagram_item, download_youtube_item
+from services.identity import filter_same_person_clips
 from services.music import (
     CURATED_TAMIL_PICKS,
     analyze_beats,
@@ -34,11 +36,12 @@ MEDIA_CACHE = os.path.join(DATA_DIR, "media_cache")
 AUDIO_CACHE = os.path.join(DATA_DIR, "audio_cache")
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+YT_COOKIES_PATH = os.path.join(DATA_DIR, "yt_cookies.txt")
 
 for d in (DATA_DIR, MEDIA_CACHE, AUDIO_CACHE, JOBS_DIR, STATIC_DIR):
     os.makedirs(d, exist_ok=True)
 
-app = FastAPI(title="BeatCut Studio", version="1.0.0")
+app = FastAPI(title="BeatCut Studio", version="1.2.0")
 
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict[str, Any]] = {}
@@ -59,7 +62,7 @@ def _log_job(job: dict[str, Any], level: str, message: str) -> None:
     entry = {"ts": datetime.now(timezone.utc).strftime("%H:%M:%S"), "level": level, "msg": message}
     with JOBS_LOCK:
         job["logs"].append(entry)
-        job["logs"] = job["logs"][-160:]
+        job["logs"] = job["logs"][-200:]
         _save_job(job)
 
 
@@ -77,7 +80,6 @@ def _load_existing_jobs() -> None:
             try:
                 with open(jfile, "r") as f:
                     job = json.load(f)
-                # Mark interrupted in-flight jobs cleanly
                 if job.get("status") not in ("done", "error"):
                     job["status"] = "error"
                     job["error"] = "Interrupted when server restarted."
@@ -97,19 +99,20 @@ def _load_existing_jobs() -> None:
         shutil.copy2(seed_src_vid, out_vid)
         if os.path.exists(seed_src_sb):
             shutil.copy2(seed_src_sb, out_sb)
-        beats_info: dict[str, Any] = {"tempo_bpm": 129.2, "duration": 29.97, "beat_count": 62, "drops": [4.32, 16.14, 17.04], "waveform": []}
+        beats_info: dict[str, Any] = {
+            "tempo_bpm": 129.2,
+            "duration": 29.97,
+            "beat_count": 62,
+            "drops": [4.32, 16.14, 17.04],
+            "waveform": [],
+        }
         if os.path.exists(seed_src_beats):
             try:
                 with open(seed_src_beats, "r") as f:
                     raw_b = json.load(f)
-                beats_info["tempo_bpm"] = round(float(raw_b.get("tempo_bpm", 129.2)), 2)
-                beats_info["duration"] = round(float(raw_b.get("duration", 29.97)), 2)
-                beats_info["beat_count"] = len(raw_b.get("beat_times", []))
-                beats_info["beat_times"] = raw_b.get("beat_times", [])
                 wav_src = raw_b.get("audio_path")
                 if wav_src and os.path.exists(wav_src):
-                    full_b = analyze_beats(wav_src, os.path.join(jdir, "beats_cache.json"))
-                    beats_info = full_b
+                    beats_info = analyze_beats(wav_src, os.path.join(jdir, "beats_cache.json"))
             except Exception:
                 pass
 
@@ -127,9 +130,18 @@ def _load_existing_jobs() -> None:
                 "album": "Jailer (Original Motion Picture Soundtrack)",
                 "artwork": "",
             },
-            "settings": {"pacing": "dynamic", "grade": "cinematic", "pace_seconds": 10, "max_retries": 5},
+            "settings": {
+                "pacing": "dynamic",
+                "grade": "cinematic",
+                "pace_seconds": 10,
+                "max_retries": 5,
+                "same_person_lock": True,
+                "enable_captions": False,
+            },
             "items": [],
             "beats": beats_info,
+            "identity": None,
+            "captions": [],
             "result": {
                 "video_url": f"/api/jobs/{seed_id}/video",
                 "storyboard_url": f"/api/jobs/{seed_id}/storyboard",
@@ -148,7 +160,7 @@ def _load_existing_jobs() -> None:
 
 class DiscoverRequest(BaseModel):
     person_name: str
-    platforms: list[str] = Field(default_factory=lambda: ["instagram", "youtube"])
+    platforms: list[str] = Field(default_factory=lambda: ["instagram"])
     max_items: int = Field(default=12, ge=2, le=24)
 
 
@@ -156,9 +168,17 @@ class ParseUrlsRequest(BaseModel):
     text: str
 
 
+class GenerateCaptionsRequest(BaseModel):
+    sample_caption: str
+    person_name: str = ""
+    song_title: str = ""
+    variation: int = 0
+    duration: float = 30.0
+    drops: list[float] = Field(default_factory=list)
+
+
 class CreateJobRequest(BaseModel):
     title: str = ""
-    # Song selection: either direct preview_url, uploaded_audio_path, or song_query (auto-grab top match)
     song_query: str = ""
     song_preview_url: str = ""
     song_title: str = ""
@@ -166,22 +186,27 @@ class CreateJobRequest(BaseModel):
     song_album: str = ""
     song_artwork: str = ""
     uploaded_audio_path: str = ""
-    # Sources: explicit URLs and/or person discovery
     urls: list[str] = Field(default_factory=list)
     person_name: str = ""
     platforms: list[str] = Field(default_factory=lambda: ["instagram", "youtube"])
     max_items: int = Field(default=12, ge=2, le=24)
-    # Editing & resilience settings
-    pacing: str = "dynamic"       # dynamic | fast | chill
-    grade: str = "cinematic"      # cinematic | vibrant | natural
+    pacing: str = "dynamic"
+    grade: str = "cinematic"
     pace_seconds: int = Field(default=10, ge=2, le=30)
     max_retries: int = Field(default=5, ge=1, le=8)
+    same_person_lock: bool = True
+    face_threshold: float = Field(default=0.34, ge=0.20, le=0.60)
+    enable_captions: bool = False
+    sample_caption: str = ""
+    caption_style: str = "cinema"
+    custom_captions: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
     job = JOBS[job_id]
     jdir = os.path.join(JOBS_DIR, job_id)
     os.makedirs(jdir, exist_ok=True)
+    cookies_file = YT_COOKIES_PATH if os.path.exists(YT_COOKIES_PATH) else None
 
     try:
         # 1. Resolve song audio
@@ -225,11 +250,11 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             wav_path = download_song_to_wav(preview_url, AUDIO_CACHE, song_meta["title"] or "song")
 
         # 2. Beat & drop analysis
-        _update_job(job, stage="analyzing_beats", progress=15.0)
+        _update_job(job, stage="analyzing_beats", progress=14.0)
         _log_job(job, "info", "Running librosa HPSS percussive beat & drop detection...")
         beats_cache = os.path.join(jdir, "beats.json")
         beats_info = analyze_beats(wav_path, beats_cache)
-        _update_job(job, beats=beats_info, progress=20.0)
+        _update_job(job, beats=beats_info, progress=19.0)
         _log_job(
             job,
             "ok",
@@ -238,7 +263,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
         )
 
         # 3. Collect media URLs (pasted URLs + optional person discovery)
-        _update_job(job, stage="discovering", progress=22.0)
+        _update_job(job, stage="discovering", progress=21.0)
         raw_url_items = parse_urls_from_text("\n".join(req.urls)) if req.urls else []
         if req.person_name.strip():
             _log_job(
@@ -259,7 +284,6 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
         if not raw_url_items:
             raise RuntimeError("No Instagram or YouTube URLs found. Paste links or enter a person's name.")
 
-        # Initialize per-item status table for live UI updates
         item_states = [
             {
                 "index": i + 1,
@@ -273,70 +297,114 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             }
             for i, it in enumerate(raw_url_items)
         ]
-        _update_job(job, items=item_states, stage="downloading_media", progress=25.0)
+        _update_job(job, items=item_states, stage="downloading_media", progress=24.0)
 
-        # 4. Resilient media download with polite rate-limit pacing & retries
-        downloaded_entries: list[tuple[str, str]] = []  # (file_path, source_id)
-        total_items = len(item_states)
-        uncached_ig_hits = 0
+        # 4. Resilient media download with rate-limit pacing, retries, and YT->IG auto-backfill
+        downloaded_entries: list[tuple[str, str]] = []
+        yt_blocked_count = 0
 
-        for idx, st in enumerate(item_states):
-            st["status"] = "downloading"
-            st["detail"] = "Fetching..."
-            _update_job(job, items=item_states)
+        def _download_queue(queue_items: list[dict[str, Any]], start_pct: float, span_pct: float) -> None:
+            nonlocal yt_blocked_count
+            total = len(queue_items)
+            for idx, st in enumerate(queue_items):
+                st["status"] = "downloading"
+                st["detail"] = "Fetching..."
+                _update_job(job, items=item_states)
 
-            def _item_log(lvl: str, msg: str, _st: dict[str, Any] = st) -> None:
-                _st["detail"] = msg
-                if lvl == "ratelimit":
-                    _st["status"] = "retrying"
-                _log_job(job, lvl, f"[{_st['index']}/{total_items} {_st['id']}] {msg}")
+                def _item_log(lvl: str, msg: str, _st: dict[str, Any] = st) -> None:
+                    _st["detail"] = msg
+                    if lvl == "ratelimit":
+                        _st["status"] = "retrying"
+                    _log_job(job, lvl, f"[{_st['index']}/{len(item_states)} {_st['id']}] {msg}")
 
-            if st["platform"] == "instagram":
-                res = download_instagram_item(
-                    st["url"],
-                    st["id"],
-                    MEDIA_CACHE,
-                    max_retries=req.max_retries,
-                    on_log=_item_log,
-                )
-                if not res.get("cached"):
-                    uncached_ig_hits += 1
-            else:
-                res = download_youtube_item(
-                    st["url"],
-                    st["id"],
-                    MEDIA_CACHE,
-                    max_retries=min(3, req.max_retries),
-                    on_log=_item_log,
-                )
+                if st["platform"] == "instagram":
+                    res = download_instagram_item(
+                        st["url"],
+                        st["id"],
+                        MEDIA_CACHE,
+                        max_retries=req.max_retries,
+                        on_log=_item_log,
+                    )
+                else:
+                    # Skip remaining YT items quickly if first YT item already hit cloud IP 403 without cookies
+                    if yt_blocked_count >= 1 and not cookies_file:
+                        res = {
+                            "files": [],
+                            "cached": False,
+                            "blocked": True,
+                            "error": "Skipped (cloud IP YT blocked — upload cookies.txt in Settings)",
+                        }
+                    else:
+                        res = download_youtube_item(
+                            st["url"],
+                            st["id"],
+                            MEDIA_CACHE,
+                            max_retries=min(2, req.max_retries),
+                            cookies_path=cookies_file,
+                            on_log=_item_log,
+                        )
+                        if res.get("blocked"):
+                            yt_blocked_count += 1
 
-            if res["files"]:
-                st["status"] = "cached" if res.get("cached") else "downloaded"
-                st["files"] = res["files"]
-                st["detail"] = f"{'Cached' if res.get('cached') else 'Downloaded'} ({len(res['files'])} file{'s' if len(res['files']) > 1 else ''})"
-                for fp in res["files"]:
-                    downloaded_entries.append((fp, st["id"]))
-            else:
-                st["status"] = "failed"
-                st["detail"] = res.get("error") or "Failed"
-                _log_job(job, "warn", f"[{st['index']}/{total_items} {st['id']}] Skipped: {st['detail']}")
+                if res["files"]:
+                    st["status"] = "cached" if res.get("cached") else "downloaded"
+                    st["files"] = res["files"]
+                    st["detail"] = f"{'Cached' if res.get('cached') else 'Downloaded'} ({len(res['files'])} file{'s' if len(res['files']) > 1 else ''})"
+                    for fp in res["files"]:
+                        downloaded_entries.append((fp, st["id"]))
+                else:
+                    st["status"] = "failed"
+                    st["detail"] = res.get("error") or "Failed"
+                    _log_job(job, "warn", f"[{st['index']}/{len(item_states)} {st['id']}] {st['detail']}")
 
-            dl_pct = 25.0 + ((idx + 1) / total_items) * 35.0
-            _update_job(job, items=item_states, progress=round(dl_pct, 1))
+                pct = start_pct + ((idx + 1) / max(1, total)) * span_pct
+                _update_job(job, items=item_states, progress=round(pct, 1))
 
-            # Polite spacing between live Instagram API requests to prevent 429s
-            if st["platform"] == "instagram" and not res.get("cached") and idx < total_items - 1:
-                # Check if next item is also instagram and likely uncached
-                next_st = item_states[idx + 1]
-                if next_st["platform"] == "instagram":
-                    _log_job(job, "info", f"Polite rate-limit cooldown ({req.pace_seconds}s) before next Instagram fetch...")
-                    time.sleep(req.pace_seconds)
+                if st["platform"] == "instagram" and not res.get("cached") and idx < total - 1:
+                    next_st = queue_items[idx + 1]
+                    if next_st["platform"] == "instagram":
+                        _log_job(job, "info", f"Polite cooldown ({req.pace_seconds}s) before next Instagram fetch...")
+                        time.sleep(req.pace_seconds)
+
+        _download_queue(item_states, start_pct=24.0, span_pct=30.0)
+
+        # Auto-backfill extra Instagram reels if YouTube failed on cloud IP during person discovery
+        if yt_blocked_count > 0 and req.person_name.strip() and len(downloaded_entries) < 6:
+            _log_job(
+                job,
+                "info",
+                f"YouTube blocked on cloud IP — auto-backfilling additional Instagram Reels for '{req.person_name.strip()}'...",
+            )
+            extra_ig = discover_instagram_reels(req.person_name.strip(), limit=max(8, req.max_items))
+            seen_urls = {it["url"] for it in item_states}
+            backfill_states = []
+            for d in extra_ig:
+                if d["url"] not in seen_urls and len(backfill_states) < 6:
+                    seen_urls.add(d["url"])
+                    new_st = {
+                        "index": len(item_states) + 1,
+                        "url": d["url"],
+                        "platform": "instagram",
+                        "id": d["id"],
+                        "title": d["title"],
+                        "status": "queued",
+                        "files": [],
+                        "detail": "IG backfill queued",
+                    }
+                    item_states.append(new_st)
+                    backfill_states.append(new_st)
+            if backfill_states:
+                _update_job(job, items=item_states)
+                _download_queue(backfill_states, start_pct=54.0, span_pct=8.0)
 
         if not downloaded_entries:
-            raise RuntimeError(
-                "None of the media URLs could be downloaded. "
-                "Try Instagram Reel URLs or check rate-limit settings."
+            hint = (
+                " YouTube downloads on cloud IPs require uploading a YouTube cookies.txt file in Section 02 "
+                "(or running BeatCut Studio locally). Instagram Reels work out-of-the-box."
+                if yt_blocked_count > 0
+                else ""
             )
+            raise RuntimeError(f"No media files could be downloaded.{hint}")
 
         # 5. Analyze clips for motion, sharpness, brightness & letterbox crops
         _update_job(job, stage="analyzing_clips", progress=62.0)
@@ -346,11 +414,34 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             meta = analyze_media_file(fp, source_id=sid)
             if meta:
                 analyzed_clips.append(meta)
-            an_pct = 62.0 + ((idx + 1) / len(downloaded_entries)) * 12.0
+            an_pct = 62.0 + ((idx + 1) / len(downloaded_entries)) * 7.0
             _update_job(job, progress=round(an_pct, 1))
 
         if not analyzed_clips:
             raise RuntimeError("Downloaded files contained no decodable video or image frames.")
+
+        # 6. Automatic Same-Person Face Verification (YuNet + SFace)
+        identity_summary: dict[str, Any] | None = None
+        if req.same_person_lock:
+            _update_job(job, stage="verifying_identity", progress=70.0)
+            _log_job(job, "info", f"Running YuNet + SFace same-person face verification (threshold {req.face_threshold:.2f})...")
+            analyzed_clips, identity_summary = filter_same_person_clips(
+                analyzed_clips,
+                similarity_threshold=req.face_threshold,
+                on_log=lambda lvl, msg: _log_job(job, lvl, msg),
+            )
+            # Annotate per-item status badges with face match info
+            rejected_sids = {r["source_id"] for r in identity_summary.get("rejected_items", [])}
+            kept_sids = {c["source_id"] for c in analyzed_clips}
+            for st in item_states:
+                if st["id"] in rejected_sids and st["id"] not in kept_sids:
+                    st["status"] = "failed"
+                    st["detail"] = "Filtered (different person)"
+                elif st["id"] in kept_sids and st["status"] in ("downloaded", "cached"):
+                    sims = [c.get("face_similarity") for c in analyzed_clips if c["source_id"] == st["id"] and c.get("face_similarity") is not None]
+                    if sims:
+                        st["detail"] = f"Face match {max(sims):.2f} ✓"
+            _update_job(job, items=item_states, identity=identity_summary, progress=75.0)
 
         # Keep at most 4 sharpest photos per carousel source so videos stay dominant
         videos = [c for c in analyzed_clips if c["type"] == "video"]
@@ -360,7 +451,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                 photos_by_src.setdefault(c["source_id"], []).append(c)
         curated_photos: list[dict[str, Any]] = []
         for sid, plist in photos_by_src.items():
-            plist.sort(key=lambda x: x.get("sharp", 0.0), reverse=True)
+            plist.sort(key=lambda x: (x.get("face_similarity") or 0.0, x.get("sharp", 0.0)), reverse=True)
             curated_photos.extend(plist[:4])
         curated_clips = videos + curated_photos
         sources_used = len({c["source_id"] for c in curated_clips})
@@ -368,11 +459,32 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
         _log_job(
             job,
             "ok",
-            f"Curated {len(videos)} videos + {len(curated_photos)} photos across {sources_used} posts.",
+            f"Curated {len(videos)} videos + {len(curated_photos)} photos across {sources_used} verified posts.",
         )
 
-        # 6. Plan beat-locked timeline & render 1080x1920 vertical reel
-        _update_job(job, stage="rendering", progress=75.0)
+        # 7. Prepare Continuous Tone-Matched Story Captions (if enabled)
+        story_captions: list[dict[str, Any]] = []
+        if req.enable_captions:
+            gen = generate_story_captions(
+                sample_caption=req.sample_caption or f"Wait till the beat drops on {song_meta.get('title') or 'this track'}",
+                beats_info=beats_info,
+                person_name=req.person_name.strip(),
+                song_title=song_meta.get("title", ""),
+            )
+            story_captions = gen["captions"]
+            # If user customized specific caption texts in the UI, map them onto the song's exact beat windows
+            if req.custom_captions:
+                cleaned_custom = [c for c in req.custom_captions if (c.get("text") or "").strip()]
+                if cleaned_custom:
+                    for i, cap in enumerate(story_captions):
+                        if i < len(cleaned_custom):
+                            cap["text"] = cleaned_custom[i]["text"].strip()
+                    story_captions = story_captions[: len(cleaned_custom)]
+            _update_job(job, captions=story_captions)
+            _log_job(job, "ok", f"Prepared {len(story_captions)} continuous story captions ({req.caption_style} style).")
+
+        # 8. Plan beat-locked timeline & render 1080x1920 vertical reel
+        _update_job(job, stage="rendering", progress=77.0)
         timeline = plan_beat_timeline(curated_clips, beats_info, pacing=req.pacing)
         _log_job(job, "info", f"Planned {len(timeline)} beat-synced cuts ({req.pacing} pacing, {req.grade} grade).")
 
@@ -380,7 +492,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
         out_sb = os.path.join(jdir, "storyboard.jpg")
 
         def _render_prog(pct: float, msg: str) -> None:
-            overall = 75.0 + (pct / 100.0) * 24.0
+            overall = 77.0 + (pct / 100.0) * 22.0
             _update_job(job, progress=round(overall, 1))
             if int(pct) % 20 == 0 or pct >= 95:
                 _log_job(job, "info", msg)
@@ -391,6 +503,8 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             out_video=out_video,
             out_storyboard=out_sb,
             grade=req.grade,
+            captions=story_captions if req.enable_captions else None,
+            caption_style=req.caption_style,
             on_progress=_render_prog,
         )
 
@@ -407,6 +521,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                 "cuts": render_res["cuts"],
                 "size_mb": render_res["size_mb"],
                 "sources_used": sources_used,
+                "captions_count": len(story_captions),
             },
         )
         _log_job(
@@ -450,6 +565,44 @@ async def api_upload_song(file: UploadFile = File(...)) -> dict[str, Any]:
         "title": os.path.splitext(file.filename or "Custom Track")[0],
         "size_mb": round(os.path.getsize(dest) / (1024 * 1024), 2),
     }
+
+
+@app.get("/api/youtube/status")
+def api_youtube_status() -> dict[str, Any]:
+    exists = os.path.exists(YT_COOKIES_PATH) and os.path.getsize(YT_COOKIES_PATH) > 40
+    return {"has_cookies": exists}
+
+
+@app.post("/api/youtube/cookies")
+async def api_upload_youtube_cookies(file: UploadFile = File(...)) -> dict[str, Any]:
+    content = await file.read()
+    if len(content) < 40 or len(content) > 2_000_000:
+        raise HTTPException(status_code=400, detail="Invalid cookies.txt file size.")
+    with open(YT_COOKIES_PATH, "wb") as f:
+        f.write(content)
+    return {"has_cookies": True, "bytes": len(content)}
+
+
+@app.delete("/api/youtube/cookies")
+def api_delete_youtube_cookies() -> dict[str, Any]:
+    if os.path.exists(YT_COOKIES_PATH):
+        os.remove(YT_COOKIES_PATH)
+    return {"has_cookies": False}
+
+
+@app.post("/api/captions/generate")
+def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
+    sample = req.sample_caption.strip()
+    if not sample:
+        raise HTTPException(status_code=400, detail="Please enter a sample caption first.")
+    beats_stub = {"duration": req.duration, "drops": req.drops}
+    return generate_story_captions(
+        sample_caption=sample,
+        beats_info=beats_stub,
+        person_name=req.person_name,
+        song_title=req.song_title,
+        variation=req.variation,
+    )
 
 
 @app.post("/api/parse-urls")
@@ -500,9 +653,14 @@ def api_create_job(req: CreateJobRequest) -> dict[str, Any]:
             "grade": req.grade,
             "pace_seconds": req.pace_seconds,
             "max_retries": req.max_retries,
+            "same_person_lock": req.same_person_lock,
+            "enable_captions": req.enable_captions,
+            "caption_style": req.caption_style,
         },
         "items": [],
         "beats": None,
+        "identity": None,
+        "captions": [],
         "result": None,
         "logs": [{"ts": datetime.now(timezone.utc).strftime("%H:%M:%S"), "level": "info", "msg": "Job created and queued."}],
     }

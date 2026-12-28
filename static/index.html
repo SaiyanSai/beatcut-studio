@@ -108,7 +108,18 @@
 
           <div class="platform-checks">
             <label><input id="platInstagram" type="checkbox" checked /> Instagram Reels &amp; Posts</label>
-            <label><input id="platYoutube" type="checkbox" checked /> YouTube Shorts &amp; Videos</label>
+            <label><input id="platYoutube" type="checkbox" /> YouTube Shorts &amp; Videos</label>
+          </div>
+
+          <div class="yt-cookies-bar">
+            <span id="ytCookiesStatus" class="helper-note">YouTube on cloud IPs requires cookies.txt (or run locally). Auto-backfills IG if blocked.</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <label class="btn btn-sm" for="ytCookiesUpload">
+                <span>Upload cookies.txt</span>
+                <input id="ytCookiesUpload" type="file" accept=".txt" class="hidden" />
+              </label>
+              <button id="ytCookiesClearBtn" class="btn btn-ghost hidden" type="button">Remove</button>
+            </div>
           </div>
 
           <div id="discoverStatus" class="helper-note" style="margin-top:10px;">
@@ -118,16 +129,65 @@
         </div>
       </section>
 
-      <!-- 03 Cut Rhythm & Resilience -->
-      <section class="panel" aria-labelledby="sec-settings">
+      <!-- 03 Continuous Story Captions -->
+      <section class="panel" aria-labelledby="sec-captions">
         <div class="section-header">
           <div class="section-title">
             <span class="step-num">03</span>
-            <h2 id="sec-settings">Edit Rhythm &amp; Rate-Limit Guard</h2>
+            <h2 id="sec-captions">Story Captions</h2>
+          </div>
+          <label class="toggle-inline" for="enableCaptionsToggle">
+            <input id="enableCaptionsToggle" type="checkbox" />
+            <span>Burn onto reel</span>
+          </label>
+        </div>
+
+        <div id="captionsBody" class="captions-body hidden">
+          <div class="input-row">
+            <input id="sampleCaptionInput" type="text" placeholder="Sample caption (e.g. Wait till the beat drops... she owns every frame ✨)" />
+            <button id="generateCaptionsBtn" class="btn" type="button">Generate Story</button>
+          </div>
+
+          <div class="caption-meta-row">
+            <div class="field" style="flex:1;min-width:160px;">
+              <label for="captionStyleSelect">On-Screen Caption Style</label>
+              <select id="captionStyleSelect">
+                <option value="cinema" selected>Cinema Subtitle · Matte Box</option>
+                <option value="pop">Bold Reel Pop · Uppercase Accent</option>
+                <option value="minimal">Minimal Pill · Soft Editorial</option>
+              </select>
+            </div>
+            <div style="display:flex;align-items:flex-end;gap:8px;">
+              <span id="captionToneBadge" class="spec-tag hidden">TONE</span>
+              <button id="regenCaptionsBtn" class="btn btn-sm hidden" type="button">Regenerate</button>
+            </div>
+          </div>
+
+          <div id="captionStoryList" class="caption-story-list hidden"></div>
+        </div>
+        <div id="captionsHint" class="helper-note">
+          Enable to enter a sample caption and automatically generate a continuous multi-beat caption story matching its exact tone, casing, and vibe.
+        </div>
+      </section>
+
+      <!-- 04 Face Lock, Rhythm & Resilience -->
+      <section class="panel" aria-labelledby="sec-settings">
+        <div class="section-header">
+          <div class="section-title">
+            <span class="step-num">04</span>
+            <h2 id="sec-settings">Face Lock, Rhythm &amp; Rate-Limit Guard</h2>
           </div>
         </div>
 
-        <div class="settings-grid">
+        <label class="feature-check-bar" for="samePersonLockToggle">
+          <input id="samePersonLockToggle" type="checkbox" checked />
+          <div>
+            <strong>Same-Person Face Lock (YuNet + SFace)</strong>
+            <div class="helper-note">Automatically verifies the dominant person across every clip and filters out mismatched people.</div>
+          </div>
+        </label>
+
+        <div class="settings-grid" style="margin-top:14px;">
           <div class="field">
             <label for="reelTitleInput">Project Title (optional)</label>
             <input id="reelTitleInput" type="text" placeholder="Auto-generated from person &amp; song" />
