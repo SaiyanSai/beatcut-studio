@@ -794,20 +794,27 @@ async function generateStoryPreview(incrementVariation = false) {
         variation: state.captionVariation,
       }),
     });
-    state.captionStory = data.captions || [];
+    const captions = data.captions || [];
     const badge = $("captionToneBadge");
     if (badge) {
       const langLbl = (data.style?.language || langMode).toUpperCase();
       const provLbl = data.provider || "LLM";
-      badge.textContent = `${langLbl} · ${provLbl}`;
+      badge.textContent = data.ok === false ? `UNAVAILABLE · ${provLbl}` : `${langLbl} · ${provLbl}`;
       badge.classList.remove("hidden");
     }
     if (data.notice && noticeEl) {
       noticeEl.textContent = data.notice;
       noticeEl.classList.remove("hidden");
     }
-    $("regenCaptionsBtn")?.classList.remove("hidden");
-    renderCaptionStoryEditor();
+    if (captions.length > 0) {
+      state.captionStory = captions;
+      $("regenCaptionsBtn")?.classList.remove("hidden");
+      renderCaptionStoryEditor();
+    } else if (data.ok === false) {
+      state.captionStory = [];
+      renderCaptionStoryEditor();
+      $("regenCaptionsBtn")?.classList.remove("hidden");
+    }
   } catch (err) {
     showFormError(`Caption generator error: ${err.message}`);
   } finally {

@@ -499,30 +499,58 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             f"Curated {len(videos)} videos + {len(curated_photos)} photos across {sources_used} verified posts.",
         )
 
-        # 7. Prepare Continuous Tone-Matched Story Captions (if enabled)
+        # 7. Prepare Continuous Story Captions (if enabled)
         story_captions: list[dict[str, Any]] = []
         if req.enable_captions:
-            gen = generate_story_captions(
-                sample_caption=req.sample_caption or f"Wait till the beat drops on {song_meta.get('title') or 'this track'}",
-                beats_info=beats_info,
-                person_name=req.person_name.strip(),
-                song_title=song_meta.get("title", ""),
-                language_mode=req.caption_language,
-            )
-            story_captions = gen["captions"]
-            if req.custom_captions:
-                cleaned_custom = [c for c in req.custom_captions if (c.get("text") or "").strip()]
-                if cleaned_custom:
-                    for i, cap in enumerate(story_captions):
-                        if i < len(cleaned_custom):
-                            cap["text"] = cleaned_custom[i]["text"].strip()
-                    story_captions = story_captions[: len(cleaned_custom)]
-            _update_job(job, captions=story_captions)
-            _log_job(
-                job,
-                "ok",
-                f"Prepared {len(story_captions)} story captions via {gen.get('provider') or 'LLM'} ({req.caption_style} style).",
-            )
+            from services.captions import _compute_windows
+
+            cleaned_custom = [c for c in (req.custom_captions or []) if (c.get("text") or "").strip()]
+            if cleaned_custom:
+                windows = _compute_windows(beats_info)
+                # Spread custom captions evenly if count differs from default windows
+                if len(cleaned_custom) <= len(windows):
+                    for (ts, te, lbl), custom in zip(windows, cleaned_custom):
+                        story_captions.append({
+                            "start": ts,
+                            "end": te,
+                            "text": custom["text"].strip(),
+                            "beat_label": custom.get("beat_label") or lbl,
+                        })
+                else:
+                    dur = float((beats_info or {}).get("duration") or 30.0)
+                    seg = max(1.5, (dur - 0.8) / len(cleaned_custom))
+                    for idx, custom in enumerate(cleaned_custom):
+                        ts = round(0.3 + idx * seg, 2)
+                        te = round(min(dur - 0.35, ts + seg - 0.15), 2)
+                        story_captions.append({
+                            "start": ts,
+                            "end": te,
+                            "text": custom["text"].strip(),
+                            "beat_label": custom.get("beat_label") or f"Part {idx + 1}",
+                        })
+                _update_job(job, captions=story_captions)
+                _log_job(job, "ok", f"Prepared {len(story_captions)} custom story captions ({req.caption_style} style).")
+            else:
+                gen = generate_story_captions(
+                    sample_caption=req.sample_caption,
+                    beats_info=beats_info,
+                    language_mode=req.caption_language,
+                    allow_single_fallback=True,
+                )
+                story_captions = gen["captions"]
+                _update_job(job, captions=story_captions)
+                if gen.get("ok"):
+                    _log_job(
+                        job,
+                        "ok",
+                        f"Prepared {len(story_captions)} story captions via {gen.get('provider') or 'LLM'} ({req.caption_style} style).",
+                    )
+                else:
+                    _log_job(
+                        job,
+                        "warn",
+                        gen.get("notice") or "Cloud LLM unavailable — kept your sample caption only.",
+                    )
 
         # 8. Plan beat-locked timeline & render 1080x1920 vertical reel
         _update_job(job, stage="rendering", progress=77.0)

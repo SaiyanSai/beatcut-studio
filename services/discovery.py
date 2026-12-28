@@ -1,4 +1,4 @@
-"""URL parsing and fresh, rotating person-name media discovery (Instagram Reels + YouTube Shorts/Videos)."""
+"""URL parsing and fast, fresh, rotating person-name media discovery (Instagram Reels + YouTube)."""
 from __future__ import annotations
 
 import json
@@ -61,6 +61,8 @@ YT_QUERY_TEMPLATES = [
     '"{name}" new video',
     '"{name}" glam shorts',
 ]
+
+DDGS_BACKENDS = ("google", "yahoo", "bing", "yandex")
 
 
 def _load_history() -> dict[str, Any]:
@@ -127,29 +129,46 @@ def parse_urls_from_text(raw_text: str) -> list[dict[str, str]]:
     return items
 
 
-def _ddg_search_html(query: str, max_retries: int = 2) -> str:
-    endpoints = [
-        "https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query}),
-        "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query}),
-    ]
-    for endpoint in endpoints:
-        for attempt in range(1, max_retries + 1):
-            req = urllib.request.Request(endpoint, headers=HEADERS)
-            try:
-                with urllib.request.urlopen(req, timeout=14) as resp:
-                    body = resp.read().decode("utf-8", errors="ignore")
-                if "instagram.com/" in urllib.parse.unquote(body):
-                    return body
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code in (429, 502, 503, 504):
-                    time.sleep(1.8 * attempt + random.uniform(0.3, 0.9))
-                    continue
-                break
-            except Exception:
-                if attempt < max_retries:
-                    time.sleep(1.2 * attempt)
-    return ""
+def _search_ig_urls_ddgs(query: str, max_results: int = 20, deadline: float | None = None) -> list[tuple[str, str, str]]:
+    """Fast multi-backend search via ddgs returning (kind, code, title) tuples."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return []
+
+    found: list[tuple[str, str, str]] = []
+    for backend in DDGS_BACKENDS:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            rows = list(DDGS(timeout=4).text(query, max_results=max_results, backend=backend))
+        except Exception:
+            continue
+        for row in rows:
+            href = urllib.parse.unquote(str(row.get("href") or ""))
+            m = re.search(r"instagram\.com/(reel|p)/([A-Za-z0-9_-]{8,16})", href, re.I)
+            if m:
+                found.append((m.group(1).lower(), m.group(2), str(row.get("title") or "").strip()))
+        if found:
+            return found
+    return found
+
+
+def _search_ig_urls_ddg_lite(query: str) -> list[tuple[str, str, str]]:
+    """Lightweight fallback directly to DuckDuckGo Lite HTML."""
+    endpoint = "https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query})
+    req = urllib.request.Request(endpoint, headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if resp.status != 200:
+                return []
+            body = urllib.parse.unquote(resp.read().decode("utf-8", errors="ignore"))
+        return [
+            (m.group(1).lower(), m.group(2), "")
+            for m in re.finditer(r"instagram\.com/(reel|p)/([A-Za-z0-9_-]{8,16})", body)
+        ]
+    except Exception:
+        return []
 
 
 def discover_instagram_reels(
@@ -157,8 +176,9 @@ def discover_instagram_reels(
     limit: int = 12,
     exclude_ids: set[str] | None = None,
     cursor_start: int = 0,
+    time_budget_sec: float = 5.5,
 ) -> tuple[list[dict[str, str]], int]:
-    """Rotate across diverse Instagram search queries and return fresh unseen reels/posts."""
+    """Rotate across diverse Instagram search queries and return fresh unseen reels/posts quickly."""
     name = person_name.strip()
     if not name:
         return [], cursor_start
@@ -167,33 +187,31 @@ def discover_instagram_reels(
     found: list[dict[str, str]] = []
     seen_now: set[str] = set()
     n_templates = len(IG_QUERY_TEMPLATES)
-    # Try up to 5 rotating queries per discovery call so we uncover fresh unseen clips fast
-    max_queries = min(5, n_templates)
+    max_queries = min(3, n_templates)
     cursor = cursor_start
+    deadline = time.monotonic() + time_budget_sec
 
     for step in range(max_queries):
-        if len(found) >= limit:
+        if len(found) >= limit or time.monotonic() >= deadline:
             break
         q = IG_QUERY_TEMPLATES[cursor % n_templates].format(name=name)
         cursor = (cursor + 1) % n_templates
-        if step > 0:
-            time.sleep(1.1)
-        try:
-            html = urllib.parse.unquote(_ddg_search_html(q))
-        except Exception:
-            continue
+
+        hits = _search_ig_urls_ddgs(q, max_results=20, deadline=deadline)
+        if not hits and time.monotonic() < deadline - 1.5:
+            hits = _search_ig_urls_ddg_lite(q)
 
         batch: list[dict[str, str]] = []
-        for m in re.finditer(r"instagram\.com/(reel|p)/([A-Za-z0-9_-]{8,16})", html):
-            kind, code = m.group(1).lower(), m.group(2)
+        for kind, code, raw_title in hits:
             if code in excluded or code in seen_now:
                 continue
             seen_now.add(code)
+            clean_title = raw_title[:68].strip() if raw_title else f"{name} · IG {kind.title()} ({code})"
             batch.append({
                 "url": f"https://www.instagram.com/{kind}/{code}/",
                 "platform": "instagram",
                 "id": code,
-                "title": f"{name} · IG {kind.title()} ({code})",
+                "title": clean_title,
                 "source": "discovery",
             })
         random.shuffle(batch)
@@ -210,6 +228,7 @@ def discover_youtube_videos(
     limit: int = 8,
     exclude_ids: set[str] | None = None,
     cursor_start: int = 0,
+    time_budget_sec: float = 12.0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Rotate across YouTube search queries and return fresh unseen relevant Shorts/Videos."""
     name = person_name.strip()
@@ -222,9 +241,10 @@ def discover_youtube_videos(
     found: list[dict[str, Any]] = []
     seen_now: set[str] = set()
     cursor = cursor_start
+    deadline = time.monotonic() + time_budget_sec
 
-    for _ in range(min(3, n_templates)):
-        if len(found) >= limit:
+    for _ in range(min(2, n_templates)):
+        if len(found) >= limit or time.monotonic() >= deadline:
             break
         q_str = YT_QUERY_TEMPLATES[cursor % n_templates].format(name=name)
         cursor = (cursor + 1) % n_templates
@@ -238,7 +258,8 @@ def discover_youtube_videos(
             search_expr,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            rem = max(4.0, deadline - time.monotonic())
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=rem)
             batch: list[dict[str, Any]] = []
             for line in proc.stdout.splitlines():
                 line = line.strip()
@@ -306,27 +327,39 @@ def discover_by_person(
     if "instagram" in plats and "youtube" in plats:
         ig_lim = max(4, int(round(max_items * 0.65)))
         yt_lim = max(2, max_items - ig_lim)
-        ig_items, ig_cursor = discover_instagram_reels(person_name, limit=ig_lim, exclude_ids=excluded, cursor_start=ig_cursor)
-        yt_items, yt_cursor = discover_youtube_videos(person_name, limit=yt_lim, exclude_ids=excluded, cursor_start=yt_cursor)
+        ig_items, ig_cursor = discover_instagram_reels(
+            person_name, limit=ig_lim, exclude_ids=excluded, cursor_start=ig_cursor, time_budget_sec=3.8
+        )
+        yt_items, yt_cursor = discover_youtube_videos(
+            person_name, limit=yt_lim, exclude_ids=excluded, cursor_start=yt_cursor, time_budget_sec=3.8
+        )
         results.extend(ig_items)
         results.extend(yt_items)
     elif "instagram" in plats:
-        ig_items, ig_cursor = discover_instagram_reels(person_name, limit=max_items, exclude_ids=excluded, cursor_start=ig_cursor)
+        ig_items, ig_cursor = discover_instagram_reels(
+            person_name, limit=max_items, exclude_ids=excluded, cursor_start=ig_cursor, time_budget_sec=5.5
+        )
         results.extend(ig_items)
     elif "youtube" in plats:
-        yt_items, yt_cursor = discover_youtube_videos(person_name, limit=max_items, exclude_ids=excluded, cursor_start=yt_cursor)
+        yt_items, yt_cursor = discover_youtube_videos(
+            person_name, limit=max_items, exclude_ids=excluded, cursor_start=yt_cursor, time_budget_sec=6.0
+        )
         results.extend(yt_items)
 
-    # If everything was already seen (exhausted pool), automatically wrap around once with shuffled fresh selection
+    # If everything was already seen (exhausted pool), wrap around cleanly with a short budget
     wrapped = False
     if not results and fresh and rec.get("seen_ids"):
         wrapped = True
         rec["seen_ids"] = []
         if "instagram" in plats:
-            ig_items, ig_cursor = discover_instagram_reels(person_name, limit=max_items, exclude_ids=set(), cursor_start=ig_cursor)
+            ig_items, ig_cursor = discover_instagram_reels(
+                person_name, limit=max_items, exclude_ids=set(), cursor_start=ig_cursor, time_budget_sec=2.5
+            )
             results.extend(ig_items)
         if "youtube" in plats and len(results) < max_items:
-            yt_items, yt_cursor = discover_youtube_videos(person_name, limit=max_items - len(results), exclude_ids=set(), cursor_start=yt_cursor)
+            yt_items, yt_cursor = discover_youtube_videos(
+                person_name, limit=max_items - len(results), exclude_ids=set(), cursor_start=yt_cursor, time_budget_sec=2.5
+            )
             results.extend(yt_items)
 
     results = results[:max_items]
@@ -334,7 +367,6 @@ def discover_by_person(
     for r in results:
         if r["id"] not in new_seen:
             new_seen.append(r["id"])
-    # Cap stored history per person to last 200 clips
     rec["seen_ids"] = new_seen[-200:]
     rec["ig_cursor"] = ig_cursor
     rec["yt_cursor"] = yt_cursor

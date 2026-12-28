@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Launch BeatCut Studio over an iOS-friendly HTTPS tunnel and display a scannable QR code.
+"""Launch BeatCut Studio over an iOS-friendly HTTPS tunnel with auto-reconnect and a scannable QR code.
 
 Providers:
   - serveo (default): Uses built-in SSH to serveo.net (*.serveousercontent.com) with a valid
-    Let's Encrypt wildcard TLS certificate trusted by iOS Safari (avoids trycloudflare.com
-    carrier/ISP certificate interception on mobile hotspots).
+    Let's Encrypt wildcard TLS certificate trusted by iOS Safari. Automatically detects stale
+    502 sockets and reconnects cleanly.
   - cloudflared: Uses Cloudflare Quick Tunnel over HTTP/2 (*.trycloudflare.com).
   - localhost.run: Uses built-in SSH to nokey@localhost.run (*.lhr.life).
 """
@@ -20,7 +20,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -151,8 +154,9 @@ def build_tunnel_command(provider: str, host: str, port: int, protocol: str) -> 
             "-T",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
             "-o", "ExitOnForwardFailure=yes",
             "-R", f"80:{host}:{port}",
             "serveo.net",
@@ -167,8 +171,9 @@ def build_tunnel_command(provider: str, host: str, port: int, protocol: str) -> 
             "-T",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
             "-R", f"80:{host}:{port}",
             "nokey@localhost.run",
         ]
@@ -201,9 +206,21 @@ def terminate_process(proc: subprocess.Popen | None) -> None:
         pass
 
 
+def _probe_tunnel_url(url: str) -> int:
+    """Return HTTP status code (or 0 on connection error) for a lightweight tunnel probe."""
+    req = urllib.request.Request(f"{url}/api/llm/status", headers={"User-Agent": "BeatCutHealth/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Expose BeatCut Studio over HTTPS with a scannable QR code for iPhone/mobile."
+        description="Expose BeatCut Studio over HTTPS with a scannable QR code and 502 auto-reconnect."
     )
     parser.add_argument(
         "--provider",
@@ -225,6 +242,11 @@ def main() -> int:
         help="Do not auto-start uvicorn even if the local port is not listening yet",
     )
     parser.add_argument(
+        "--no-reconnect",
+        action="store_true",
+        help="Exit if the tunnel drops or returns 502 instead of automatically reconnecting",
+    )
+    parser.add_argument(
         "--no-invert",
         action="store_true",
         help="Use standard black-on-white ASCII blocks (better for light-background terminals)",
@@ -243,12 +265,14 @@ def main() -> int:
         print(f"[tunnel] Error: {exc}", file=sys.stderr)
         return 1
 
+    stop_event = threading.Event()
     server_proc: subprocess.Popen | None = None
-    tunnel_proc: subprocess.Popen[str] | None = None
+    active_tunnel: list[subprocess.Popen[str] | None] = [None]
 
     def handle_signal(_signum: int, _frame: object) -> None:
+        stop_event.set()
         print("\n[tunnel] Shutting down...", flush=True)
-        terminate_process(tunnel_proc)
+        terminate_process(active_tunnel[0])
         terminate_process(server_proc)
         sys.exit(0)
 
@@ -266,56 +290,99 @@ def main() -> int:
                 if is_port_open(args.host, args.port):
                     break
                 time.sleep(0.35)
-            if not is_port_open(args.host, args.port):
-                print(
-                    f"[tunnel] Warning: port {args.port} did not open within 20s; continuing anyway.",
-                    file=sys.stderr,
-                )
         elif is_port_open(args.host, args.port):
             print(f"[tunnel] Found BeatCut Studio already running on {args.host}:{args.port}.", flush=True)
 
-        print(f"[tunnel] Starting {args.provider} HTTPS tunnel...", flush=True)
-        tunnel_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-
         pattern = PROVIDER_PATTERNS[args.provider]
         qr_png = Path(args.qr_png) if args.qr_png else None
-        url_printed = False
-        connected_printed = False
 
-        assert tunnel_proc.stdout is not None
-        for line in tunnel_proc.stdout:
-            clean = ANSI_RE.sub("", line)
-            if args.verbose:
-                print(line, end="", flush=True)
-            elif "ERR " in clean or "Permission denied" in clean or "Connection refused" in clean:
-                print(f"[{args.provider}] {clean.strip()}", file=sys.stderr, flush=True)
+        while not stop_event.is_set():
+            print(f"[tunnel] Starting {args.provider} HTTPS tunnel...", flush=True)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            active_tunnel[0] = proc
 
-            if not url_printed:
-                match = pattern.search(clean)
-                if match:
-                    url_printed = True
-                    print_qr_banner(
-                        match.group(0),
-                        provider=args.provider,
-                        invert=not args.no_invert,
-                        qr_png=qr_png,
-                    )
-            if args.provider == "cloudflared" and not connected_printed and "Registered tunnel connection" in clean:
-                connected_printed = True
-                print("[tunnel] Cloudflare edge connection registered — ready to scan!", flush=True)
+            live_url_holder: list[str] = []
+            watchdog_stop = threading.Event()
 
-        rc = tunnel_proc.wait()
-        if not url_printed:
-            print(f"[tunnel] {args.provider} exited before publishing a URL (exit code {rc}).", file=sys.stderr)
-        return rc
+            def watchdog() -> None:
+                # Wait for tunnel URL to be established before probing
+                for _ in range(40):
+                    if watchdog_stop.wait(0.5):
+                        return
+                    if live_url_holder:
+                        break
+                if not live_url_holder or args.provider == "cloudflared":
+                    return
+                bad_streak = 0
+                while not watchdog_stop.wait(25.0):
+                    if proc.poll() is not None:
+                        return
+                    # Only treat 502/503 as stale tunnel if local uvicorn is actually alive
+                    if not is_port_open(args.host, args.port):
+                        continue
+                    code = _probe_tunnel_url(live_url_holder[0])
+                    if code in (502, 503, 504):
+                        bad_streak += 1
+                        if bad_streak >= 2:
+                            print(
+                                f"[tunnel] Detected stale {code} Bad Gateway on {live_url_holder[0]} — reconnecting...",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            terminate_process(proc)
+                            return
+                    else:
+                        bad_streak = 0
+
+            wd_thread = threading.Thread(target=watchdog, daemon=True)
+            if not args.no_reconnect:
+                wd_thread.start()
+
+            url_printed = False
+            connected_printed = False
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                clean = ANSI_RE.sub("", line)
+                if args.verbose:
+                    print(line, end="", flush=True)
+                elif "ERR " in clean or "Permission denied" in clean or "Connection refused" in clean:
+                    print(f"[{args.provider}] {clean.strip()}", file=sys.stderr, flush=True)
+
+                if not url_printed:
+                    match = pattern.search(clean)
+                    if match:
+                        url_printed = True
+                        url = match.group(0)
+                        live_url_holder.append(url)
+                        print_qr_banner(
+                            url,
+                            provider=args.provider,
+                            invert=not args.no_invert,
+                            qr_png=qr_png,
+                        )
+                if args.provider == "cloudflared" and not connected_printed and "Registered tunnel connection" in clean:
+                    connected_printed = True
+                    print("[tunnel] Cloudflare edge connection registered — ready to scan!", flush=True)
+
+            watchdog_stop.set()
+            rc = proc.wait()
+            active_tunnel[0] = None
+
+            if stop_event.is_set() or args.no_reconnect:
+                return rc
+            print(f"[tunnel] Tunnel disconnected (exit {rc}). Reconnecting in 3s...", file=sys.stderr, flush=True)
+            time.sleep(3.0)
+
+        return 0
     finally:
-        terminate_process(tunnel_proc)
+        stop_event.set()
+        terminate_process(active_tunnel[0])
         terminate_process(server_proc)
 
 
