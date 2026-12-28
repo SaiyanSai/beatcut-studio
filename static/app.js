@@ -100,6 +100,12 @@ async function runSongSearch(query, autoSelectFirst = false) {
   }
 }
 
+function formatTrackDuration(ms) {
+  const s = Math.round((ms || 0) / 1000);
+  if (!s) return "";
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 function renderSongResults(results) {
   const box = $("songResults");
   if (!results.length) {
@@ -112,22 +118,26 @@ function renderSongResults(results) {
   results.forEach((song) => {
     const card = document.createElement("div");
     card.className = "song-card";
-    if (state.selectedSong && state.selectedSong.preview_url === song.preview_url) {
+    if (state.selectedSong && state.selectedSong.track_id === song.track_id) {
       card.classList.add("selected");
     }
+    const durStr = formatTrackDuration(song.duration_ms);
+    const kindTag = song.is_full ? (durStr ? `${durStr} · Full` : "Full") : "0:30 · Preview";
     card.innerHTML = `
       <img class="song-art" src="${escapeHtml(song.artwork)}" alt="" loading="lazy" />
       <div class="song-info">
         <div class="song-title">${escapeHtml(song.title)}</div>
-        <div class="song-artist">${escapeHtml(song.artist)}</div>
+        <div class="song-artist">${escapeHtml(song.artist)} · ${escapeHtml(kindTag)}</div>
       </div>
-      <button class="play-mini" type="button" title="Preview 30s audio">&#9654;</button>
+      ${song.preview_url ? '<button class="play-mini" type="button" title="Preview audio">&#9654;</button>' : ""}
     `;
     const playBtn = card.querySelector(".play-mini");
-    playBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      toggleAudioPreview(song.preview_url, playBtn);
-    });
+    if (playBtn) {
+      playBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleAudioPreview(song.preview_url, playBtn);
+      });
+    }
     card.addEventListener("click", () => {
       selectSong(song);
       box.querySelectorAll(".song-card").forEach((el) => el.classList.remove("selected"));
@@ -141,7 +151,9 @@ function selectSong(song) {
   state.selectedSong = song;
   $("selectedTrackBar").classList.remove("hidden");
   $("selectedTrackTitle").textContent = song.title || "Selected Track";
-  $("selectedTrackArtist").textContent = song.artist || song.album || "Ready for beat detection";
+  const durStr = formatTrackDuration(song.duration_ms);
+  const tag = song.is_full && durStr ? ` · ${durStr} full song` : "";
+  $("selectedTrackArtist").textContent = (song.artist || song.album || "Ready for beat detection") + tag;
   const art = $("selectedTrackArt");
   if (song.artwork) {
     art.src = song.artwork;
@@ -406,6 +418,7 @@ async function submitJob() {
     title: $("reelTitleInput").value.trim(),
     song_query: songQuery,
     song_preview_url: state.selectedSong?.preview_url || "",
+    song_full_url: state.selectedSong?.full_url || "",
     song_title: state.selectedSong?.title || "",
     song_artist: state.selectedSong?.artist || "",
     song_album: state.selectedSong?.album || "",

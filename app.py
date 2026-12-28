@@ -200,6 +200,7 @@ class CreateJobRequest(BaseModel):
     title: str = ""
     song_query: str = ""
     song_preview_url: str = ""
+    song_full_url: str = ""
     song_title: str = ""
     song_artist: str = ""
     song_album: str = ""
@@ -230,7 +231,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
     cookies_file = YT_COOKIES_PATH if os.path.exists(YT_COOKIES_PATH) else None
 
     try:
-        # 1. Resolve song audio
+        # 1. Resolve song audio (full original track via JioSaavn, or uploaded audio)
         _update_job(job, status="running", stage="fetching_song", progress=6.0)
         wav_path = ""
         if req.uploaded_audio_path and os.path.exists(req.uploaded_audio_path):
@@ -244,36 +245,41 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             }
         else:
             preview_url = req.song_preview_url.strip()
+            full_url = req.song_full_url.strip()
             song_meta = {
                 "title": req.song_title,
                 "artist": req.song_artist,
                 "album": req.song_album,
                 "artwork": req.song_artwork,
             }
-            if not preview_url:
+            if not full_url and not preview_url:
                 query = req.song_query.strip() or "Kaavaalaa Anirudh"
-                _log_job(job, "info", f"Searching Apple Music catalog for '{query}'...")
+                _log_job(job, "info", f"Searching full-length music catalog for '{query}'...")
                 matches = search_songs(query, country="IN", limit=5)
                 if not matches:
-                    raise RuntimeError(f"Could not find any audio preview for song '{query}'.")
+                    raise RuntimeError(f"Could not find any audio track for song '{query}'.")
                 top = matches[0]
-                preview_url = top["preview_url"]
+                preview_url = top.get("preview_url", "")
+                full_url = top.get("full_url", "")
                 song_meta = {
                     "title": top["title"],
                     "artist": top["artist"],
                     "album": top["album"],
                     "artwork": top["artwork"],
                 }
-                _log_job(job, "ok", f"Selected track: {top['title']} — {top['artist']}")
+                dur_s = int(round((top.get("duration_ms") or 0) / 1000))
+                dur_lbl = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s else ""
+                _log_job(job, "ok", f"Selected track: {top['title']} — {top['artist']}" + (f" ({dur_lbl})" if dur_lbl else ""))
 
             _update_job(job, song=song_meta)
-            _log_job(job, "info", f"Downloading audio track ({song_meta['title']})...")
-            wav_path = download_song_to_wav(preview_url, AUDIO_CACHE, song_meta["title"] or "song")
+            label_q = f"{song_meta['title']} {song_meta['artist']}".strip() or req.song_query.strip() or "song"
+            _log_job(job, "info", f"Downloading original full audio track ({song_meta['title'] or label_q})...")
+            wav_path = download_song_to_wav(preview_url, AUDIO_CACHE, label_q, full_url=full_url)
 
-        # Apply configured reel time limit (in minutes -> seconds) via trim or seamless crossfade loop
+        # Apply configured reel time limit (trim only — NEVER loop or extend the original song)
         target_seconds = round(float(req.time_limit_minutes) * 60.0, 2)
-        _log_job(job, "info", f"Preparing soundtrack for {req.time_limit_minutes:g} min ({target_seconds:.0f}s) time limit...")
         wav_path = prepare_audio_for_duration(wav_path, target_seconds, jdir)
+        _log_job(job, "info", f"Soundtrack ready (capped at {req.time_limit_minutes:g} min max, no looping/repeating).")
 
         # 2. Beat & drop analysis
         _update_job(job, stage="analyzing_beats", progress=14.0)
@@ -794,7 +800,12 @@ def api_discover_reset(req: ResetDiscoveryRequest) -> dict[str, Any]:
 def api_create_job(req: CreateJobRequest) -> dict[str, Any]:
     if not req.urls and not req.person_name.strip():
         raise HTTPException(status_code=400, detail="Provide at least one reel/video URL or a person's name.")
-    if not (req.song_preview_url.strip() or req.song_query.strip() or req.uploaded_audio_path.strip()):
+    if not (
+        req.song_full_url.strip()
+        or req.song_preview_url.strip()
+        or req.song_query.strip()
+        or req.uploaded_audio_path.strip()
+    ):
         raise HTTPException(status_code=400, detail="Provide a song name, pick a search result, or upload audio.")
 
     job_id = f"reel_{uuid.uuid4().hex[:10]}"
