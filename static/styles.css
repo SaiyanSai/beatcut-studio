@@ -177,6 +177,7 @@ body::before {
 
 input[type="text"],
 input[type="number"],
+input[type="password"],
 textarea,
 select {
   width: 100%;
@@ -1031,6 +1032,7 @@ button, a, label, select, input {
   /* 16px font prevents iOS Safari auto-zoom on input focus */
   input[type="text"],
   input[type="number"],
+  input[type="password"],
   textarea,
   select {
     font-size: 16px;

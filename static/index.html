@@ -122,8 +122,11 @@
             </div>
           </div>
 
-          <div id="discoverStatus" class="helper-note" style="margin-top:10px;">
-            Search automatically finds relevant reels &amp; shorts. You can cherry-pick discovered links or launch directly.
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;flex-wrap:wrap;">
+            <div id="discoverStatus" class="helper-note">
+              Each click rotates search queries and skips previously seen clips so every edit gets fresh footage.
+            </div>
+            <button id="resetSeenBtn" class="btn btn-ghost hidden" type="button">Reset Seen</button>
           </div>
           <div id="discoveredList" class="discovered-list hidden"></div>
         </div>
@@ -134,7 +137,7 @@
         <div class="section-header">
           <div class="section-title">
             <span class="step-num">03</span>
-            <h2 id="sec-captions">Story Captions</h2>
+            <h2 id="sec-captions">Story Captions (Cloud LLM)</h2>
           </div>
           <label class="toggle-inline" for="enableCaptionsToggle">
             <input id="enableCaptionsToggle" type="checkbox" />
@@ -144,31 +147,53 @@
 
         <div id="captionsBody" class="captions-body">
           <div class="input-row">
-            <input id="sampleCaptionInput" type="text" placeholder="Sample caption (e.g. Wait till the beat drops... she owns every frame ✨)" />
+            <input id="sampleCaptionInput" type="text" placeholder="Sample caption (e.g. Avaloda smile paathaale full day bright aagidum ✨)" />
             <button id="generateCaptionsBtn" class="btn" type="button">Generate Story</button>
           </div>
 
           <div class="chip-row" aria-label="Sample caption tones" style="margin-top:0;">
-            <button class="chip caption-preset-chip" type="button" data-sample="Wait till the beat drops... she owns every single frame ✨">Hype · Wait till the drop</button>
-            <button class="chip caption-preset-chip" type="button" data-sample="pov: you can't stop replaying this edit">POV · Lowercase</button>
-            <button class="chip caption-preset-chip" type="button" data-sample="Semma mass entry incoming macha 🔥">Tanglish · Mass</button>
-            <button class="chip caption-preset-chip" type="button" data-sample="Golden light and effortless grace in every turn">Cinematic · Soft</button>
+            <button class="chip caption-preset-chip" type="button" data-lang="tanglish" data-sample="Avaloda smile paathaale full day bright aagidum ✨">Tanglish · Romantic</button>
+            <button class="chip caption-preset-chip" type="button" data-lang="tanglish" data-sample="Semma mass entry incoming macha 🔥">Tanglish · Mass</button>
+            <button class="chip caption-preset-chip" type="button" data-lang="english" data-sample="POV: you accidentally bumped into your childhood crush at a wedding">POV · Story</button>
+            <button class="chip caption-preset-chip" type="button" data-lang="auto" data-sample="Wait till the beat drops... she owns every single frame ✨">Hype · Beat Drop</button>
           </div>
 
           <div class="caption-meta-row">
-            <div class="field" style="flex:1;min-width:160px;">
-              <label for="captionStyleSelect">On-Screen Caption Style</label>
+            <div class="field" style="flex:1;min-width:140px;">
+              <label for="captionLangSelect">Caption Language</label>
+              <select id="captionLangSelect">
+                <option value="auto" selected>Match Prompt (Auto)</option>
+                <option value="tanglish">Tanglish (Tamil + English)</option>
+                <option value="english">English</option>
+              </select>
+            </div>
+            <div class="field" style="flex:1;min-width:150px;">
+              <label for="captionStyleSelect">On-Screen Style</label>
               <select id="captionStyleSelect">
                 <option value="cinema" selected>Cinema Subtitle · Matte Box</option>
                 <option value="pop">Bold Reel Pop · Uppercase Accent</option>
                 <option value="minimal">Minimal Pill · Soft Editorial</option>
               </select>
             </div>
-            <div style="display:flex;align-items:flex-end;gap:8px;">
-              <span id="captionToneBadge" class="spec-tag hidden">TONE</span>
-              <button id="regenCaptionsBtn" class="btn btn-sm hidden" type="button">Regenerate</button>
+          </div>
+
+          <!-- Compact Free Cloud LLM Key Config -->
+          <div class="yt-cookies-bar" style="margin-top:0;">
+            <div style="flex:1;min-width:180px;">
+              <div id="llmStatusText" class="helper-note">AI Engine: Pollinations (free keyless) · Paste a free Gemini / Groq / OpenRouter key for best Tanglish</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;">
+              <input id="llmKeyInput" type="password" placeholder="Optional free API key (Gemini AIza..., Groq gsk_..., OpenRouter sk-or-...)" style="flex:1;min-width:180px;" />
+              <button id="llmKeySaveBtn" class="btn btn-sm" type="button">Save Key</button>
+              <button id="llmKeyClearBtn" class="btn btn-ghost hidden" type="button">Clear</button>
             </div>
           </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span id="captionToneBadge" class="spec-tag hidden">LLM</span>
+            <button id="regenCaptionsBtn" class="btn btn-sm hidden" type="button">Regenerate</button>
+          </div>
+          <div id="captionNotice" class="helper-note hidden" style="color:var(--amber-bright);"></div>
 
           <div id="captionStoryList" class="caption-story-list hidden"></div>
         </div>

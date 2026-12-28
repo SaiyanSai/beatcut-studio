@@ -1,11 +1,16 @@
-"""Continuous tone-matched story caption generator for beat-synced vertical reels."""
+"""Free cloud-LLM continuous story caption generator with English & authentic Tanglish support."""
 from __future__ import annotations
 
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 from typing import Any
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLM_CONFIG_PATH = os.path.join(BASE_DIR, "data", "llm_config.json")
 
 EMOJI_RE = re.compile(
     "["
@@ -16,15 +21,72 @@ EMOJI_RE = re.compile(
     flags=re.UNICODE,
 )
 
+TANGLISH_MARKERS = {
+    "paathaale", "paathu", "romba", "semma", "vera", "azhagu", "thalaivi", "kadhal",
+    "kuthu", "macha", "machan", "chellam", "uyir", "pattu", "manasu", "ippo", "dhaan",
+    "konjam", "kannu", "theriyala", "mudiyala", "aagudhu", "aagidum", "iruku", "irukku",
+    "avaloda", "avanoda", "unna", "enna", "vandha", "pona", "sirippu", "vaazhkai", "mass",
+    "ennamo", "oru", "nee", "naan", "namma", "thaan", "vaanga", "podu", "marana",
+}
 
-def _extract_emojis(text: str) -> list[str]:
-    found = EMOJI_RE.findall(text)
-    out: list[str] = []
-    for chunk in found:
-        for ch in chunk:
-            if ch != "\ufe0f" and ch not in out:
-                out.append(ch)
-    return out
+
+def detect_provider_from_key(api_key: str) -> str:
+    k = api_key.strip()
+    if k.startswith("AIza"):
+        return "gemini"
+    if k.startswith("gsk_"):
+        return "groq"
+    if k.startswith("sk-or-"):
+        return "openrouter"
+    if k.startswith("sk-"):
+        return "openai"
+    return "gemini"
+
+
+def load_llm_config() -> dict[str, str]:
+    """Load free cloud LLM credentials from data/llm_config.json or environment variables."""
+    cfg: dict[str, str] = {"provider": "", "api_key": ""}
+    if os.path.exists(LLM_CONFIG_PATH):
+        try:
+            with open(LLM_CONFIG_PATH, "r") as f:
+                saved = json.load(f)
+            if saved.get("api_key"):
+                cfg["api_key"] = saved["api_key"].strip()
+                cfg["provider"] = saved.get("provider") or detect_provider_from_key(cfg["api_key"])
+                return cfg
+        except Exception:
+            pass
+
+    for env_name, prov in [
+        ("GEMINI_API_KEY", "gemini"),
+        ("GROQ_API_KEY", "groq"),
+        ("OPENROUTER_API_KEY", "openrouter"),
+        ("OPENAI_API_KEY", "openai"),
+    ]:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return {"provider": prov, "api_key": val}
+    return cfg
+
+
+def save_llm_config(api_key: str, provider: str = "") -> dict[str, Any]:
+    key = api_key.strip()
+    if not key:
+        if os.path.exists(LLM_CONFIG_PATH):
+            os.remove(LLM_CONFIG_PATH)
+        return {"configured": False, "provider": "pollinations-free"}
+    prov = provider.strip().lower() or detect_provider_from_key(key)
+    os.makedirs(os.path.dirname(LLM_CONFIG_PATH), exist_ok=True)
+    with open(LLM_CONFIG_PATH, "w") as f:
+        json.dump({"provider": prov, "api_key": key}, f, indent=2)
+    return {"configured": True, "provider": prov}
+
+
+def get_llm_status() -> dict[str, Any]:
+    cfg = load_llm_config()
+    if cfg.get("api_key"):
+        return {"configured": True, "provider": cfg["provider"]}
+    return {"configured": False, "provider": "pollinations-free"}
 
 
 def _detect_casing(text: str) -> str:
@@ -37,258 +99,249 @@ def _detect_casing(text: str) -> str:
         return "upper"
     if lower == len(letters) and len(letters) >= 4:
         return "lower"
-    words = [w for w in re.findall(r"[A-Za-z]+", text) if len(w) > 2]
-    if words and sum(1 for w in words if w[0].isupper()) / len(words) >= 0.72:
-        return "title"
     return "sentence"
 
 
-def _apply_casing(text: str, casing: str) -> str:
-    if casing == "upper":
-        return text.upper()
-    if casing == "lower":
-        return text.lower()
-    if casing == "title":
-        return " ".join(w[0].upper() + w[1:] if w else w for w in text.split(" "))
-    # sentence case: preserve intentional caps like POV, Tamil, etc.
-    if text and text[0].islower():
-        return text[0].upper() + text[1:]
-    return text
+def _detect_language(sample: str, requested_lang: str) -> str:
+    req = (requested_lang or "auto").strip().lower()
+    if req in ("tanglish", "english"):
+        return req
+    tokens = set(re.findall(r"[a-zA-Z]+", sample.lower()))
+    if tokens & TANGLISH_MARKERS:
+        return "tanglish"
+    return "english"
 
 
-def analyze_caption_style(sample: str) -> dict[str, Any]:
-    """Detect tone, casing, emoji vocabulary, POV framing, and cadence from a user's sample caption."""
-    clean = sample.strip()
-    low = clean.lower()
-    emojis = _extract_emojis(clean)
-    casing = _detect_casing(clean)
-    has_ellipsis = "..." in clean or "…" in clean
-    has_bang = "!" in clean
-    is_pov = low.startswith("pov") or "pov:" in low or low.startswith("when ") or low.startswith("me when")
-
-    # Classify tone bucket by keywords + emoji signals
-    scores = {
-        "tanglish": 0,
-        "hype": 0,
-        "romantic": 0,
-        "savage": 0,
-        "playful": 0,
-        "cinematic": 0,
-    }
-    tanglish_words = ["mass", "semma", "vera level", "azhagu", "thalaivi", "kadhal", "kuthu", "macha", "vibe", "rasathi", "chellam", "uyir", "tamil", "pattu", "marana"]
-    hype_words = ["beat", "drop", "fire", "lit", "banger", "energy", "crazy", "insane", "dance", "vibe", "hit", "boom", "go off", "wait for", "wait till", "watch"]
-    romantic_words = ["love", "heart", "smile", "crush", "dream", "pretty", "gorgeous", "angel", "eyes", "fall", "magical", "soft", "sweet", "forever", "soul", "glow"]
-    savage_words = ["queen", "main character", "own", "unbothered", "aura", "slay", "crown", "level", "iconic", "untouchable", "boss", "serve", "ate", "no competition"]
-    playful_words = ["not me", "literally", "stop", "help", "can't", "obsessed", "rewatch", "loop", "sorry", "excuse me", "who allowed", "illegal"]
-    cinematic_words = ["frame", "golden", "hour", "sunset", "cinema", "movie", "scene", "light", "story", "moment", "grace", "timeless", "pure", "art"]
-
-    for w in tanglish_words:
-        if w in low:
-            scores["tanglish"] += 3
-    for w in hype_words:
-        if w in low:
-            scores["hype"] += 2
-    for w in romantic_words:
-        if w in low:
-            scores["romantic"] += 2
-    for w in savage_words:
-        if w in low:
-            scores["savage"] += 2
-    for w in playful_words:
-        if w in low:
-            scores["playful"] += 2
-    for w in cinematic_words:
-        if w in low:
-            scores["cinematic"] += 2
-
-    if any(e in emojis for e in ("🔥", "⚡", "💥", "🥁", "🚀")):
-        scores["hype"] += 2
-    if any(e in emojis for e in ("❤", "♥", "💖", "💕", "🥹", "😍", "🤍", "🌸")):
-        scores["romantic"] += 2
-    if any(e in emojis for e in ("👑", "💅", "😎", "🖤", "✨")):
-        scores["savage"] += 1
-    if any(e in emojis for e in ("😭", "😂", "💀", "🫠", "👀")):
-        scores["playful"] += 2
-
-    top_tone = max(scores.items(), key=lambda kv: kv[1])
-    tone = top_tone[0] if top_tone[1] > 0 else ("playful" if is_pov else "cinematic")
-
-    return {
-        "tone": tone,
-        "casing": casing,
-        "emojis": emojis,
-        "has_ellipsis": has_ellipsis,
-        "has_bang": has_bang,
-        "is_pov": is_pov,
-        "word_count": len(clean.split()),
-    }
-
-
-# Multi-variation continuous 7-beat narrative arcs per tone:
-# Slots: [0=Opening Hook (replaced by user's sample), 1=Pre-Drop Build, 2=Drop #1 Payoff,
-#         3=Mid-Groove Escalation, 4=Breakdown/Twist, 5=Drop #2 Climax, 6=Outro Mic-Drop]
-STORY_ARCS: dict[str, list[list[str]]] = {
-    "hype": [
-        [
-            "Hold on, the rhythm is just warming up",
-            "Right on the drop — every frame turns electric",
-            "Zero misses, just pure nonstop momentum",
-            "Wait... catch your breath for half a second",
-            "And then the chorus hits ten times harder",
-            "Replay button didn't stand a chance",
-        ],
-        [
-            "Three, two, one — watch the energy flip",
-            "Boom. Locked straight into the beat",
-            "Every single cut hits right on cue",
-            "Give it a beat to breathe...",
-            "Full volume now — this is the peak",
-            "Tell me you're not watching that again",
-        ],
-    ],
-    "romantic": [
-        [
-            "Then the sunlight catches that smile for a second",
-            "And suddenly the whole soundtrack feels made for this",
-            "Every turn looks like a frame out of a favorite film",
-            "Just one quiet breath before the rush returns",
-            "Heart skipping right on the chorus drop",
-            "Some moments just stay on repeat in your head",
-        ],
-        [
-            "Every little glance slows time down a notch",
-            "Right as the beat blooms — pure magic on screen",
-            "Soft grace meeting unstoppable rhythm",
-            "Hold that thought for just one heartbeat...",
-            "And it all comes rushing back in full color",
-            "Honestly, couldn't look away even if I tried",
-        ],
-    ],
-    "savage": [
-        [
-            "Give it two seconds before the whole room notices",
-            "Main character energy locked right on the drop",
-            "Effortless look after effortless look — zero skips",
-            "A quick pause just to let it sink in",
-            "Now turn the aura all the way up",
-            "Standard set. Nobody's topping this cut",
-        ],
-        [
-            "Watch the switch flip right on cue",
-            "Walked in and immediately owned every angle",
-            "Not a single wasted frame in the sequence",
-            "Wait... did you think that was the best part?",
-            "Because the real show starts right here",
-            "Iconic from the first beat to the fade-out",
-        ],
-    ],
-    "playful": [
-        [
-            "Wait no, keep watching — it gets even better",
-            "Okay yeah, that beat drop just ended me",
-            "How is every single clip somehow a 10 out of 10",
-            "Hold up, quick breather before I lose it again",
-            "Nah this part right here lives rent free now",
-            "Me hitting replay for the fourteenth time straight",
-        ],
-        [
-            "Like seriously, brace yourself for the next second",
-            "Boom — instantly obsessed, no notes at all",
-            "Every transition just keeps raising the bar",
-            "Pause for one second... are we seeing this?",
-            "And the chorus comes back swinging even harder",
-            "Officially stuck on this loop all day",
-        ],
-    ],
-    "tanglish": [
-        [
-            "Konjam wait pannu — beat drop varudhu",
-            "Semma entry right on the kuthu hit",
-            "Every single frame vera level elegance",
-            "Oru second pause... feel the build-up",
-            "Full mass chorus mode unlocked now",
-            "Loop-la pottu paaka vendiya vibe idhu",
-        ],
-        [
-            "Hold on — ippo dhaan real magic start aagudhu",
-            "Straight fire synced right to the rhythm",
-            "Grace plus pure Tamil energy in every cut",
-            "Oru chinna breath before the blast...",
-            "Vera maari climax right on the beat",
-            "Replay button guaranteed — semma cut",
-        ],
-    ],
-    "cinematic": [
-        [
-            "A quiet second of golden light before everything shifts",
-            "Then the rhythm breaks open in full motion",
-            "Frame by frame, every color tells the next chapter",
-            "A brief hush between the pulses",
-            "Before the finale sweeps in at full brilliance",
-            "Full circle — ending right where the light began",
-        ],
-        [
-            "The calm before the soundtrack takes over",
-            "Every cut landing in step with the pulse",
-            "Movement, warmth, and effortless presence",
-            "One suspended moment in the middle of the rush",
-            "Then the crescendo carries the whole story home",
-            "Fade out on the frame you remember most",
-        ],
-    ],
-}
-
-
-def _try_llm_story(
-    sample_caption: str,
-    style: dict[str, Any],
-    n_lines: int,
-    person_name: str,
-    song_title: str,
-) -> list[str] | None:
-    """Optionally use GEMINI_API_KEY if present in env for custom LLM story generation."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return None
-    prompt = (
-        f"You are writing a continuous {n_lines}-line story of short on-screen Instagram Reel captions "
-        f"that match the EXACT tone, casing ({style['casing']}), slang, punctuation, and emoji style of this sample caption:\n"
-        f"Sample caption (use this as Line 1 verbatim or lightly tightened): \"{sample_caption}\"\n"
-        f"Context: person='{person_name or 'featured star'}', song='{song_title or 'upbeat track'}', tone='{style['tone']}'.\n"
-        f"Each line should be 4-11 words, flow continuously like one connected story synced to intro -> build -> beat drop 1 -> groove -> pause -> beat drop 2 -> outro.\n"
-        f"Return ONLY a JSON array of {n_lines} strings."
-    )
-    payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.8, "responseMimeType": "application/json"},
-    }).encode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
+def _extract_json_array(raw_text: str) -> list[str] | None:
+    """Robustly parse a JSON string array even if wrapped in markdown fences or extra text."""
+    text = raw_text.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    # Try direct JSON parse
     try:
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        arr = json.loads(text)
-        if isinstance(arr, list) and len(arr) >= 4 and all(isinstance(x, str) for x in arr):
-            return [x.strip() for x in arr[:n_lines] if x.strip()]
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            if parsed and isinstance(parsed[0], list):
+                parsed = parsed[0]
+            cleaned = [str(x).strip() for x in parsed if str(x).strip()]
+            if len(cleaned) >= 3:
+                return cleaned
+        if isinstance(parsed, dict):
+            for k in ("captions", "lines", "story", "items"):
+                if isinstance(parsed.get(k), list):
+                    cleaned = [str(x).strip() for x in parsed[k] if str(x).strip()]
+                    if len(cleaned) >= 3:
+                        return cleaned
     except Exception:
-        return None
+        pass
+
+    # Regex fallback: find first [...] block
+    m = re.search(r"\[[\s\S]*\]", text)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, list):
+                if parsed and isinstance(parsed[0], list):
+                    parsed = parsed[0]
+                cleaned = [str(x).strip() for x in parsed if str(x).strip()]
+                if len(cleaned) >= 3:
+                    return cleaned
+        except Exception:
+            pass
     return None
 
 
-def generate_story_captions(
+def _build_llm_messages(
     sample_caption: str,
-    beats_info: dict[str, Any] | None = None,
-    person_name: str = "",
-    song_title: str = "",
-    variation: int = 0,
-) -> dict[str, Any]:
-    """Generate a beat-timed continuous caption story matching the sample caption's exact tone."""
-    sample = sample_caption.strip()
-    if not sample:
-        return {"style": None, "captions": []}
+    n_lines: int,
+    lang: str,
+    casing: str,
+    person_name: str,
+    song_title: str,
+    variation: int,
+) -> tuple[str, str]:
+    tanglish_guide = (
+        "LANGUAGE: TANGLISH (natural spoken Chennai/Tamil written in English letters smoothly mixed with everyday English).\n"
+        "Use authentic colloquial Tamil Instagram reel phrasing — examples of GOOD natural Tanglish:\n"
+        '- "Avaloda smile paathaale full day bright aagidum"\n'
+        '- "Oru second kooda kannu edukka mudiyala"\n'
+        '- "Ippo dhaan manasu konjam calm aagudhu"\n'
+        '- "Indha look vera level mass-a iruku"\n'
+        '- "Repeat-la paathute irukalam pola thonudhu"\n'
+        "NEVER invent fake/broken Tamil words or awkward literal translations. Keep every line natural and crisp."
+        if lang == "tanglish"
+        else "LANGUAGE: Natural modern English matching the exact dialect/slang of the sample caption."
+    )
 
-    style = analyze_caption_style(sample)
+    sys_prompt = (
+        "You are an expert Instagram Reels creative director writing ONE continuous, cohesive story across sequential on-screen captions.\n"
+        "STRICT RULES:\n"
+        f"1. Write EXACTLY {n_lines} short sequential caption lines (5 to 11 words each) that form ONE unbroken story.\n"
+        "2. Line 1 MUST keep the user's exact sample caption (or translate Line 1 naturally into Tanglish ONLY if Language is TANGLISH and the sample is purely English).\n"
+        "3. Lines 2..N MUST directly continue the EXACT plot, characters, emotion, and premise of the user's sample caption — NEVER switch to generic lines about 'beat drops' or 'frames' unless the sample itself is about that.\n"
+        f"4. Match the sample caption's exact casing ({casing}), tone, humor/romance/drama, and emoji style (if the sample has no emojis, use zero emojis).\n"
+        f"5. {tanglish_guide}\n"
+        f"6. Return ONLY a valid JSON array of {n_lines} strings. No markdown fences, no numbering, no explanation."
+    )
+
+    angle_hint = ""
+    if variation > 0:
+        angles = [
+            "Take a slightly more emotional/heartfelt twist in the continuation.",
+            "Take a more playful, witty twist in the continuation.",
+            "Make the buildup more dramatic with a memorable closing punchline.",
+        ]
+        angle_hint = f"\nCreative variation #{variation}: {angles[(variation - 1) % len(angles)]}"
+
+    user_prompt = (
+        f'Sample caption (Line 1): "{sample_caption}"\n'
+        f"Total sequential story lines needed: {n_lines}\n"
+        f"Context (use subtly only if it fits the story): person='{person_name or 'the star'}', soundtrack='{song_title or 'upbeat track'}'."
+        f"{angle_hint}\n"
+        f"Output ONLY a JSON array of {n_lines} strings."
+    )
+    return sys_prompt, user_prompt
+
+
+def _call_gemini(api_key: str, sys_prompt: str, user_prompt: str) -> tuple[list[str] | None, str]:
+    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = json.dumps({
+            "systemInstruction": {"parts": [{"text": sys_prompt}]},
+            "contents": [{"parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.85, "responseMimeType": "application/json"},
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            txt = data["candidates"][0]["content"]["parts"][0]["text"]
+            lines = _extract_json_array(txt)
+            if lines:
+                return lines, f"gemini ({model})"
+        except Exception:
+            continue
+    return None, ""
+
+
+def _call_openai_compat(
+    endpoint: str,
+    model: str,
+    sys_prompt: str,
+    user_prompt: str,
+    api_key: str = "",
+    extra_headers: dict[str, str] | None = None,
+    timeout: int = 22,
+) -> list[str] | None:
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
+
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.85,
+    }).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    txt = data["choices"][0]["message"]["content"]
+    return _extract_json_array(txt)
+
+
+def _generate_via_cloud_llm(
+    sample_caption: str,
+    n_lines: int,
+    lang: str,
+    casing: str,
+    person_name: str,
+    song_title: str,
+    variation: int,
+) -> tuple[list[str] | None, str, str]:
+    """Call configured free cloud LLM (Gemini / Groq / OpenRouter) or Pollinations keyless API."""
+    sys_prompt, user_prompt = _build_llm_messages(
+        sample_caption, n_lines, lang, casing, person_name, song_title, variation
+    )
+    cfg = load_llm_config()
+    prov = cfg.get("provider", "")
+    key = cfg.get("api_key", "")
+
+    # 1. Configured Free Cloud Provider (Gemini / Groq / OpenRouter / OpenAI)
+    if key:
+        if prov == "gemini":
+            lines, label = _call_gemini(key, sys_prompt, user_prompt)
+            if lines:
+                return lines, label, ""
+        elif prov == "groq":
+            for model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+                try:
+                    lines = _call_openai_compat("https://api.groq.com/openai/v1/chat/completions", model, sys_prompt, user_prompt, api_key=key)
+                    if lines:
+                        return lines, f"groq ({model})", ""
+                except Exception:
+                    continue
+        elif prov == "openrouter":
+            for model in ("google/gemma-3-27b-it:free", "meta-llama/llama-3.3-70b-instruct:free", "qwen/qwen3-8b:free"):
+                try:
+                    lines = _call_openai_compat(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        model,
+                        sys_prompt,
+                        user_prompt,
+                        api_key=key,
+                        extra_headers={"HTTP-Referer": "https://beatcut.studio", "X-Title": "BeatCut Studio"},
+                    )
+                    if lines:
+                        return lines, f"openrouter ({model})", ""
+                except Exception:
+                    continue
+        elif prov == "openai":
+            try:
+                lines = _call_openai_compat("https://api.openai.com/v1/chat/completions", "gpt-4o-mini", sys_prompt, user_prompt, api_key=key)
+                if lines:
+                    return lines, "openai (gpt-4o-mini)", ""
+            except Exception:
+                pass
+
+    # 2. Keyless Free Cloud Fallback: Pollinations OpenAI-compatible API
+    last_err = ""
+    for attempt in range(2):
+        try:
+            lines = _call_openai_compat(
+                "https://text.pollinations.ai/openai",
+                "openai-fast",
+                sys_prompt,
+                user_prompt,
+                timeout=22,
+            )
+            if lines:
+                return lines, "pollinations (free cloud)", ""
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+            if exc.code in (429, 502, 503):
+                time.sleep(2.5)
+                continue
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            break
+
+    notice = (
+        f"Free keyless LLM unavailable ({last_err or 'rate-limited'}). "
+        "Add a free Gemini (aistudio.google.com) or Groq (console.groq.com) API key in Story Captions for unlimited Tanglish & English AI stories."
+    )
+    return None, "template-fallback", notice
+
+
+def _compute_windows(beats_info: dict[str, Any] | None) -> list[tuple[float, float, str]]:
     dur = float((beats_info or {}).get("duration") or 30.0)
     drops = sorted(float(d) for d in (beats_info or {}).get("drops", []) if 2.0 < float(d) < dur - 2.0)
 
@@ -299,8 +352,7 @@ def generate_story_captions(
         mid_groove = round(d1 + (d2 - d1) * 0.44, 2)
         breakdown = max(mid_groove + 2.2, round(d2 - 2.0, 2))
         outro = max(d2 + 3.5, round(dur - 4.2, 2))
-
-        windows = [
+        return [
             (0.25, pre_d1 - 0.12, "Hook"),
             (pre_d1, d1 - 0.08, "Build"),
             (d1, mid_groove - 0.15, "Drop 1"),
@@ -309,57 +361,101 @@ def generate_story_captions(
             (d2, outro - 0.15, "Drop 2"),
             (outro, max(outro + 1.8, dur - 0.45), "Finale"),
         ]
+
+    n_segs = max(8, min(16, int(round(dur / 5.5))))
+    seg_len = (dur - 0.8) / n_segs
+    windows = []
+    for idx in range(n_segs):
+        ts = round(0.3 + idx * seg_len, 2)
+        te = round(min(dur - 0.35, ts + seg_len - 0.18), 2)
+        if idx == 0:
+            label = "Hook"
+        elif idx == n_segs - 1:
+            label = "Finale"
+        elif any(abs(d - ts) <= seg_len * 0.55 for d in drops):
+            label = f"Drop {idx}"
+        else:
+            label = f"Part {idx + 1}"
+        windows.append((ts, te, label))
+    return windows
+
+
+def _fallback_lines(sample: str, n_lines: int, lang: str, casing: str) -> list[str]:
+    if lang == "tanglish":
+        cont = [
+            "Oru second kooda kannu edukka mudiyala",
+            "Ippo dhaan real vibe start aagudhu",
+            "Every single look vera level-a iruku",
+            "Konjam pause... indha moment-a feel pannu",
+            "Manasu full-a idhe dhaan odite iruku",
+            "Repeat-la paathute irukalam pola thonudhu",
+            "Indha vibe marakka mudiyadha oru memory",
+            "Semma mood, zero skips all the way",
+        ]
     else:
-        # Multi-minute reel: pace one continuous caption beat every ~5.5s, anchored near drops
-        n_segs = max(8, min(20, int(round(dur / 5.5))))
-        seg_len = (dur - 0.8) / n_segs
-        windows = []
-        for idx in range(n_segs):
-            ts = round(0.3 + idx * seg_len, 2)
-            te = round(min(dur - 0.35, ts + seg_len - 0.18), 2)
-            if idx == 0:
-                label = "Hook"
-            elif idx == n_segs - 1:
-                label = "Finale"
-            elif any(abs(d - ts) <= seg_len * 0.55 for d in drops):
-                label = f"Drop {idx}"
-            else:
-                label = f"Part {idx + 1}"
-            windows.append((ts, te, label))
+        cont = [
+            "Wait for what happens right after that",
+            "And suddenly the whole moment shifts completely",
+            "Every second just keeps getting better than the last",
+            "Hold that thought for just one heartbeat",
+            "Because this is the part nobody forgets",
+            "Still replaying this exact moment on loop",
+            "Honestly couldn't have written a better ending",
+            "Some moments just stay with you all day",
+        ]
 
-    llm_lines = _try_llm_story(sample, style, len(windows), person_name, song_title)
-    if llm_lines and len(llm_lines) == len(windows):
-        lines = llm_lines
+    def fmt(s: str) -> str:
+        if casing == "lower":
+            return s.lower()
+        if casing == "upper":
+            return s.upper()
+        return s
+
+    out = [sample]
+    idx = 0
+    while len(out) < n_lines:
+        out.append(fmt(cont[idx % len(cont)]))
+        idx += 1
+    return out[:n_lines]
+
+
+def generate_story_captions(
+    sample_caption: str,
+    beats_info: dict[str, Any] | None = None,
+    person_name: str = "",
+    song_title: str = "",
+    language_mode: str = "auto",
+    variation: int = 0,
+) -> dict[str, Any]:
+    """Generate a prompt-faithful continuous caption story using a free cloud LLM (English or Tanglish)."""
+    sample = sample_caption.strip()
+    if not sample:
+        return {"style": None, "provider": "", "notice": "", "captions": []}
+
+    casing = _detect_casing(sample)
+    lang = _detect_language(sample, language_mode)
+    windows = _compute_windows(beats_info)
+    n_lines = len(windows)
+
+    llm_lines, provider, notice = _generate_via_cloud_llm(
+        sample_caption=sample,
+        n_lines=n_lines,
+        lang=lang,
+        casing=casing,
+        person_name=person_name,
+        song_title=song_title,
+        variation=variation,
+    )
+
+    if llm_lines:
+        lines = list(llm_lines)
+        while len(lines) < n_lines:
+            lines.append(lines[-1])
+        lines = lines[:n_lines]
     else:
-        arcs = STORY_ARCS.get(style["tone"], STORY_ARCS["cinematic"])
-        # Chain variations for multi-minute stories so lines stay varied and continuous
-        combined_arc: list[str] = []
-        for v in range(len(arcs)):
-            combined_arc.extend(arcs[(variation + v) % len(arcs)])
-        raw_lines = [sample]
-        while len(raw_lines) < len(windows):
-            raw_lines.extend(combined_arc)
-        raw_lines = raw_lines[: len(windows)]
+        lines = _fallback_lines(sample, n_lines, lang, casing)
 
-        lines = [sample]
-        emojis = style["emojis"]
-        for i, line in enumerate(raw_lines[1:], start=1):
-            txt = line
-            if i == 2 and song_title and len(song_title) <= 18 and "soundtrack" in txt.lower():
-                txt = txt.replace("soundtrack", song_title).replace("Soundtrack", song_title)
-            elif i == 5 and person_name and len(person_name) <= 20 and style["tone"] in ("savage", "romantic") and variation % 2 == 1:
-                txt = f"{person_name} — {txt[0].lower()}{txt[1:]}"
-
-            txt = _apply_casing(txt, style["casing"])
-            if style["has_bang"] and not txt.endswith(("!", "?", "...")):
-                if i % 3 == 2:
-                    txt = txt + "!"
-            if emojis and (i % 3 == 2 or i == len(windows) - 1):
-                em = emojis[(i + variation) % len(emojis)]
-                if em not in txt:
-                    txt = f"{txt} {em}"
-            lines.append(txt)
-
+    dur = float((beats_info or {}).get("duration") or 30.0)
     captions = []
     for idx, ((ts, te, beat_label), text) in enumerate(zip(windows, lines), start=1):
         captions.append({
@@ -370,4 +466,9 @@ def generate_story_captions(
             "text": text,
         })
 
-    return {"style": style, "captions": captions}
+    return {
+        "style": {"language": lang, "casing": casing},
+        "provider": provider,
+        "notice": notice,
+        "captions": captions,
+    }

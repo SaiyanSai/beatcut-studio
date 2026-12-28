@@ -231,8 +231,8 @@ async function runPersonDiscovery() {
   hideFormError();
   const btn = $("discoverBtn");
   btn.disabled = true;
-  btn.textContent = "Discovering...";
-  $("discoverStatus").textContent = `Searching ${platforms.join(" & ")} for "${name}"...`;
+  btn.textContent = "Finding new...";
+  $("discoverStatus").textContent = `Searching ${platforms.join(" & ")} for fresh unseen clips of "${name}"...`;
 
   try {
     const data = await safeFetchJson("/api/discover", {
@@ -242,20 +242,46 @@ async function runPersonDiscovery() {
         person_name: name,
         platforms,
         max_items: parseInt($("discoverCountSelect").value, 10) || 12,
+        exclude_ids: state.discoveredItems.map((i) => i.id),
+        fresh: true,
       }),
     });
 
     state.discoveredItems = (data.items || []).map((it) => ({ ...it, checked: true }));
     renderDiscoveredList();
+    const seenNote = data.seen_total ? ` · ${data.seen_total} tracked in history` : "";
+    const wrapNote = data.wrapped ? " (cycled back through refreshed pool)" : "";
     $("discoverStatus").textContent = state.discoveredItems.length
-      ? `Found ${state.discoveredItems.length} clips for "${name}". Uncheck any you want to skip, then click Generate.`
-      : `No clips found for "${name}". Try another spelling or paste direct URLs.`;
+      ? `Found ${state.discoveredItems.length} fresh clips for "${name}"${seenNote}${wrapNote}. Click again for another new batch.`
+      : `No new clips found for "${name}". Click Reset Seen or paste direct URLs.`;
+    $("resetSeenBtn")?.classList.toggle("hidden", !(data.seen_total > 0));
+    btn.textContent = "Find New Clips";
     updateRenderSummary();
   } catch (err) {
     $("discoverStatus").textContent = `Discovery error: ${err.message}`;
+    btn.textContent = "Discover Clips";
   } finally {
     btn.disabled = false;
-    btn.textContent = "Discover Clips";
+  }
+}
+
+async function resetSeenDiscovery() {
+  const name = $("personNameInput").value.trim();
+  try {
+    await safeFetchJson("/api/discover/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ person_name: name }),
+    });
+    state.discoveredItems = [];
+    renderDiscoveredList();
+    $("resetSeenBtn")?.classList.add("hidden");
+    $("discoverStatus").textContent = name
+      ? `Cleared seen history for "${name}". Tap Discover Clips to search fresh.`
+      : "Cleared seen clip history.";
+    $("discoverBtn").textContent = "Discover Clips";
+  } catch (err) {
+    showFormError(err.message);
   }
 }
 
@@ -383,6 +409,7 @@ async function submitJob() {
     same_person_lock: $("samePersonLockToggle")?.checked ?? true,
     enable_captions: enableCaptions,
     sample_caption: sampleCaption,
+    caption_language: $("captionLangSelect")?.value || "auto",
     caption_style: $("captionStyleSelect")?.value || "cinema",
     custom_captions: enableCaptions ? state.captionStory : [],
   };
@@ -680,6 +707,59 @@ async function handleYtCookiesClear() {
   }
 }
 
+async function loadLlmStatus() {
+  try {
+    const data = await safeFetchJson("/api/llm/status");
+    updateLlmStatusUi(data);
+  } catch {
+    // ignore
+  }
+}
+
+function updateLlmStatusUi(data) {
+  const txt = $("llmStatusText");
+  const clearBtn = $("llmKeyClearBtn");
+  if (!txt) return;
+  if (data.configured) {
+    txt.textContent = `AI Engine: ${String(data.provider || "cloud").toUpperCase()} API key active (English & Tanglish ready)`;
+    txt.style.color = "var(--sage)";
+    clearBtn?.classList.remove("hidden");
+  } else {
+    txt.textContent = "AI Engine: Pollinations (free keyless) · Paste a free Gemini / Groq / OpenRouter key for unlimited Tanglish";
+    txt.style.color = "";
+    clearBtn?.classList.add("hidden");
+  }
+}
+
+async function handleSaveLlmKey() {
+  const key = $("llmKeyInput")?.value.trim() || "";
+  if (!key) {
+    showFormError("Paste a free Gemini (AIza...), Groq (gsk_...), or OpenRouter (sk-or-...) API key first.");
+    return;
+  }
+  hideFormError();
+  try {
+    const data = await safeFetchJson("/api/llm/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: key }),
+    });
+    $("llmKeyInput").value = "";
+    updateLlmStatusUi(data);
+  } catch (err) {
+    showFormError(`Failed to save API key: ${err.message}`);
+  }
+}
+
+async function handleClearLlmKey() {
+  try {
+    const data = await safeFetchJson("/api/llm/config", { method: "DELETE" });
+    updateLlmStatusUi(data);
+  } catch (err) {
+    showFormError(err.message);
+  }
+}
+
 async function generateStoryPreview(incrementVariation = false) {
   const sample = $("sampleCaptionInput").value.trim();
   if (!sample) {
@@ -687,7 +767,6 @@ async function generateStoryPreview(incrementVariation = false) {
     return;
   }
   hideFormError();
-  // Auto-enable captions toggle whenever the user generates a caption story
   const toggle = $("enableCaptionsToggle");
   if (toggle && !toggle.checked) toggle.checked = true;
 
@@ -697,8 +776,12 @@ async function generateStoryPreview(incrementVariation = false) {
   const btn = $("generateCaptionsBtn");
   btn.disabled = true;
   btn.textContent = "Writing...";
+  const noticeEl = $("captionNotice");
+  noticeEl?.classList.add("hidden");
+
   try {
     const mins = Math.min(5, Math.max(0.25, parseFloat($("timeLimitMinutesInput")?.value) || 0.5));
+    const langMode = $("captionLangSelect")?.value || "auto";
     const data = await safeFetchJson("/api/captions/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -706,15 +789,22 @@ async function generateStoryPreview(incrementVariation = false) {
         sample_caption: sample,
         person_name: $("personNameInput")?.value.trim() || "",
         song_title: state.selectedSong?.title || $("songSearchInput")?.value.trim() || "",
+        language_mode: langMode,
         time_limit_minutes: mins,
         variation: state.captionVariation,
       }),
     });
     state.captionStory = data.captions || [];
     const badge = $("captionToneBadge");
-    if (data.style?.tone && badge) {
-      badge.textContent = `TONE: ${data.style.tone.toUpperCase()}`;
+    if (badge) {
+      const langLbl = (data.style?.language || langMode).toUpperCase();
+      const provLbl = data.provider || "LLM";
+      badge.textContent = `${langLbl} · ${provLbl}`;
       badge.classList.remove("hidden");
+    }
+    if (data.notice && noticeEl) {
+      noticeEl.textContent = data.notice;
+      noticeEl.classList.remove("hidden");
     }
     $("regenCaptionsBtn")?.classList.remove("hidden");
     renderCaptionStoryEditor();
@@ -866,6 +956,7 @@ async function saveActiveReelToPhotos() {
 document.addEventListener("DOMContentLoaded", () => {
   loadCuratedSongs();
   loadYoutubeStatus();
+  loadLlmStatus();
   refreshJobs();
 
   $("songSearchBtn").addEventListener("click", () => runSongSearch());
@@ -905,6 +996,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   $("discoverBtn").addEventListener("click", runPersonDiscovery);
+  $("resetSeenBtn")?.addEventListener("click", resetSeenDiscovery);
   $("personNameInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -915,11 +1007,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("ytCookiesUpload")?.addEventListener("change", handleYtCookiesUpload);
   $("ytCookiesClearBtn")?.addEventListener("click", handleYtCookiesClear);
+  $("llmKeySaveBtn")?.addEventListener("click", handleSaveLlmKey);
+  $("llmKeyClearBtn")?.addEventListener("click", handleClearLlmKey);
 
   // Story caption quick-tap presets & generation
   document.querySelectorAll(".caption-preset-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("sampleCaptionInput").value = btn.dataset.sample || "";
+      if (btn.dataset.lang && $("captionLangSelect")) {
+        $("captionLangSelect").value = btn.dataset.lang;
+      }
       generateStoryPreview(false);
     });
   });

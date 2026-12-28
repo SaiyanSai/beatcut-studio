@@ -17,8 +17,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from services.analyzer import analyze_media_file
-from services.captions import generate_story_captions
-from services.discovery import discover_by_person, discover_instagram_reels, parse_urls_from_text
+from services.captions import generate_story_captions, get_llm_status, save_llm_config
+from services.discovery import (
+    discover_by_person,
+    discover_instagram_reels,
+    parse_urls_from_text,
+    reset_discovery_history,
+)
 from services.downloader import download_instagram_item, download_youtube_item
 from services.identity import filter_same_person_clips
 from services.music import (
@@ -163,16 +168,28 @@ class DiscoverRequest(BaseModel):
     person_name: str
     platforms: list[str] = Field(default_factory=lambda: ["instagram"])
     max_items: int = Field(default=12, ge=2, le=24)
+    exclude_ids: list[str] = Field(default_factory=list)
+    fresh: bool = True
+
+
+class ResetDiscoveryRequest(BaseModel):
+    person_name: str = ""
 
 
 class ParseUrlsRequest(BaseModel):
     text: str
 
 
+class LLMConfigRequest(BaseModel):
+    api_key: str = ""
+    provider: str = ""
+
+
 class GenerateCaptionsRequest(BaseModel):
     sample_caption: str
     person_name: str = ""
     song_title: str = ""
+    language_mode: str = "auto"   # auto | tanglish | english
     variation: int = 0
     duration: float = 30.0
     time_limit_minutes: float | None = Field(default=None, ge=0.15, le=5.0)
@@ -201,6 +218,7 @@ class CreateJobRequest(BaseModel):
     face_threshold: float = Field(default=0.34, ge=0.20, le=0.60)
     enable_captions: bool = False
     sample_caption: str = ""
+    caption_language: str = "auto"
     caption_style: str = "cinema"
     custom_captions: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -277,9 +295,15 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             _log_job(
                 job,
                 "info",
-                f"Discovering reels & videos for '{req.person_name.strip()}' on {', '.join(req.platforms)}...",
+                f"Discovering fresh unseen reels & videos for '{req.person_name.strip()}' on {', '.join(req.platforms)}...",
             )
-            discovered = discover_by_person(req.person_name.strip(), platforms=req.platforms, max_items=req.max_items)
+            disc_res = discover_by_person(
+                req.person_name.strip(),
+                platforms=req.platforms,
+                max_items=req.max_items,
+                fresh=True,
+            )
+            discovered = disc_res.get("items", [])
             existing_urls = {it["url"] for it in raw_url_items}
             added = 0
             for d in discovered:
@@ -287,7 +311,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                     raw_url_items.append(d)
                     existing_urls.add(d["url"])
                     added += 1
-            _log_job(job, "ok", f"Discovered {added} media URLs for '{req.person_name.strip()}'")
+            _log_job(job, "ok", f"Discovered {added} fresh media URLs for '{req.person_name.strip()}' ({disc_res.get('seen_total', 0)} tracked)")
 
         if not raw_url_items:
             raise RuntimeError("No Instagram or YouTube URLs found. Paste links or enter a person's name.")
@@ -381,9 +405,14 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             _log_job(
                 job,
                 "info",
-                f"YouTube blocked on cloud IP — auto-backfilling additional Instagram Reels for '{req.person_name.strip()}'...",
+                f"YouTube blocked on cloud IP — auto-backfilling fresh Instagram Reels for '{req.person_name.strip()}'...",
             )
-            extra_ig = discover_instagram_reels(req.person_name.strip(), limit=max(8, req.max_items))
+            seen_ids = {it["id"] for it in item_states}
+            extra_ig, _ = discover_instagram_reels(
+                req.person_name.strip(),
+                limit=max(8, req.max_items),
+                exclude_ids=seen_ids,
+            )
             seen_urls = {it["url"] for it in item_states}
             backfill_states = []
             for d in extra_ig:
@@ -478,9 +507,9 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                 beats_info=beats_info,
                 person_name=req.person_name.strip(),
                 song_title=song_meta.get("title", ""),
+                language_mode=req.caption_language,
             )
             story_captions = gen["captions"]
-            # If user customized specific caption texts in the UI, map them onto the song's exact beat windows
             if req.custom_captions:
                 cleaned_custom = [c for c in req.custom_captions if (c.get("text") or "").strip()]
                 if cleaned_custom:
@@ -489,7 +518,11 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                             cap["text"] = cleaned_custom[i]["text"].strip()
                     story_captions = story_captions[: len(cleaned_custom)]
             _update_job(job, captions=story_captions)
-            _log_job(job, "ok", f"Prepared {len(story_captions)} continuous story captions ({req.caption_style} style).")
+            _log_job(
+                job,
+                "ok",
+                f"Prepared {len(story_captions)} story captions via {gen.get('provider') or 'LLM'} ({req.caption_style} style).",
+            )
 
         # 8. Plan beat-locked timeline & render 1080x1920 vertical reel
         _update_job(job, stage="rendering", progress=77.0)
@@ -598,6 +631,21 @@ def api_delete_youtube_cookies() -> dict[str, Any]:
     return {"has_cookies": False}
 
 
+@app.get("/api/llm/status")
+def api_llm_status() -> dict[str, Any]:
+    return get_llm_status()
+
+
+@app.post("/api/llm/config")
+def api_llm_config(req: LLMConfigRequest) -> dict[str, Any]:
+    return save_llm_config(req.api_key, req.provider)
+
+
+@app.delete("/api/llm/config")
+def api_llm_config_delete() -> dict[str, Any]:
+    return save_llm_config("", "")
+
+
 @app.post("/api/captions/generate")
 def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
     sample = req.sample_caption.strip()
@@ -610,6 +658,7 @@ def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
         beats_info=beats_stub,
         person_name=req.person_name,
         song_title=req.song_title,
+        language_mode=req.language_mode,
         variation=req.variation,
     )
 
@@ -625,8 +674,25 @@ def api_discover(req: DiscoverRequest) -> dict[str, Any]:
     name = req.person_name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Please enter a person's name or topic.")
-    items = discover_by_person(name, platforms=req.platforms, max_items=req.max_items)
-    return {"person_name": name, "count": len(items), "items": items}
+    res = discover_by_person(
+        name,
+        platforms=req.platforms,
+        max_items=req.max_items,
+        exclude_ids=req.exclude_ids,
+        fresh=req.fresh,
+    )
+    return {
+        "person_name": name,
+        "count": len(res["items"]),
+        "items": res["items"],
+        "seen_total": res["seen_total"],
+        "wrapped": res["wrapped"],
+    }
+
+
+@app.post("/api/discover/reset")
+def api_discover_reset(req: ResetDiscoveryRequest) -> dict[str, Any]:
+    return reset_discovery_history(req.person_name)
 
 
 @app.post("/api/jobs")

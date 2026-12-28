@@ -5,11 +5,12 @@ Automated beat-synced **9:16 vertical reel generator** (`1080×1920 @ 30 fps`). 
 ## Features
 
 - **Song Search & Beat Tracking:** Searches Apple Music / iTunes previews (including quick-pick Tamil upbeat tracks) or accepts custom MP3/WAV/M4A uploads, then runs `librosa` HPSS percussive beat & drop detection.
-- **Dual Media Discovery:**
+- **Dual Media Discovery (Fresh Results Every Time):**
   - **Paste URLs:** Extracts Instagram Reels/Posts and YouTube Videos/Shorts (numbered lists supported).
-  - **Find by Person:** Searches Instagram Reels (DuckDuckGo Lite/HTML) and YouTube Shorts (`yt-dlp` relevance-filtered) so you can cherry-pick clips or launch automatically.
+  - **Find by Person:** Rotates across 16 Instagram & 8 YouTube query variations and tracks seen clip IDs per person (`data/discovery_history.json`) so every search returns **fresh, unseen clips** for new edits (with a one-tap **Reset Seen** option).
 - **Automatic Same-Person Face Lock (`YuNet + SFace`):** Extracts face embeddings across all clips, finds the dominant person cluster, filters out clips showing a different person, and prioritizes timestamps where that person's face is clearly framed.
-- **Continuous Story Captions:** Give a single sample caption and BeatCut Studio detects its tone, casing, POV style, and vibe (hype, romantic, savage, playful, Tanglish, or cinematic), generates a continuous multi-beat caption story synced to your track's drops, lets you edit every line, and burns them cleanly onto the 1080×1920 video.
+- **Free Cloud LLM Continuous Story Captions (English & Tanglish):** Give any sample caption and BeatCut Studio calls a free cloud LLM (keyless `text.pollinations.ai` out of the box, or your own free **Gemini**, **Groq**, or **OpenRouter** API key via the UI or env vars `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY`) to continue your exact prompt & vibe in English or natural **Tanglish** (Tamil written in English letters), lets you edit every line, and burns them cleanly onto the 1080×1920 video.
+- **Reel Time Limit (Minutes) & Save to iPhone Photos:** Set target reel duration from `0.25` to `5.0` minutes (automatically trims or beat-crossfade-loops audio), exports iOS-native `avc1` H.264/AAC MP4, and includes one-tap **Save to Photos** using the Web Share API on iPhone Safari.
 - **Rate-Limit Guard & YouTube Cookies Support:** Configurable polite cooldown between Instagram fetches, `Retry-After` handling, exponential backoff with jitter on HTTP `429`/`5xx`, local caching, optional `cookies.txt` upload for YouTube on cloud IPs, and automatic Instagram backfill if YouTube is rate-limited.
 - **Frame-Accurate Beat-Synced Rendering:** Auto-crops letterboxes, pairs major musical drops with high-energy dance/action shots + warm flash transitions and beat-reactive zoom punches, turns photo carousels into 1-beat Ken Burns bursts, and masters audio at `-14 LUFS`.
 - **Mobile-Optimized Studio UI:** Responsive darkroom NLE interface tuned for both desktop and iPhone 13 mini (`375×812` viewport, safe-area insets, bottom dock, and native 9:16 playback).

@@ -8,6 +8,7 @@ venv/
 # Runtime caches, models & generated reels
 data/
 models/*.onnx
+models/*.gguf
 *.mp4
 *.mov
 *.wav
