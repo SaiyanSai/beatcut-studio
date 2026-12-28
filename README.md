@@ -65,16 +65,17 @@ Automated beat-synced **9:16 vertical reel generator** (`1080×1920 @ 30 fps`). 
 
 ---
 
-## Access From Your Phone via Cloudflare Tunnel (HTTP/2)
+## Access From Your Phone via Cloudflare Tunnel (HTTP/2 + QR Code)
 
-If you want to open BeatCut Studio from a phone on cellular or a mobile hotspot (where QUIC/UDP can be blocked), run Cloudflare Tunnel over **HTTP/2**:
+If you want to open BeatCut Studio from a phone on cellular or a mobile hotspot (where QUIC/UDP can be blocked), run the included Cloudflare HTTP/2 tunnel launcher — it prints a **scannable QR code** directly in your terminal (and saves `data/tunnel_qr.png`):
 
 1. Install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).
-2. Start a quick tunnel pointed at port `8000`:
+2. Run the tunnel launcher (it auto-starts the BeatCut Studio server if port `8000` isn't running yet):
    ```bash
-   cloudflared tunnel --url http://127.0.0.1:8000 --protocol http2
+   python3 tunnel.py
    ```
-3. Open the printed `https://<random-subdomain>.trycloudflare.com` link on your phone.
+   *(Already running `uvicorn` separately? Pass `--no-server`. On a light-background terminal, pass `--no-invert`.)*
+3. Point your phone camera at the QR code printed in the terminal (or open the printed `https://<random-subdomain>.trycloudflare.com` link).
 
 ---
 
@@ -83,12 +84,15 @@ If you want to open BeatCut Studio from a phone on cellular or a mobile hotspot 
 ```text
 beatcut-studio/
 ├── app.py                  # FastAPI server, job queue, REST API & MP4 streaming
+├── tunnel.py               # Cloudflare HTTP/2 tunnel launcher with terminal & PNG QR code
 ├── requirements.txt        # Python dependencies
 ├── services/
 │   ├── music.py            # Song search, audio transcoding & librosa HPSS beat/drop detection
 │   ├── discovery.py        # URL parser & person-name Instagram/YouTube discovery
 │   ├── downloader.py       # Rate-limit aware downloader (instasave API + yt-dlp) with cache
 │   ├── analyzer.py         # ffprobe + OpenCV motion/sharpness/letterbox analysis
+│   ├── identity.py         # YuNet + SFace automatic same-person face lock
+│   ├── captions.py         # Free cloud LLM continuous story captions (English & Tanglish)
 │   └── renderer.py         # Beat-synced 1080x1920 30fps renderer & storyboard generator
 └── static/
     ├── index.html          # Semantic studio web UI

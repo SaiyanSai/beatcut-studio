@@ -10,3 +10,4 @@ pillow-heif>=0.18.0
 numpy>=1.26.0
 yt-dlp>=2025.1.0
 yt-dlp-ejs>=0.1.0
+qrcode>=7.4
