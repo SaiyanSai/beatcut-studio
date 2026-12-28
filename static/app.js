@@ -379,11 +379,22 @@ async function submitJob() {
     });
     await refreshJobs(data.job_id);
     switchDetailTab("queue");
+    setMobileView("screening");
   } catch (err) {
     showFormError(err.message);
   } finally {
     btn.disabled = false;
     btn.textContent = "Generate Beat-Synced Reel";
+  }
+}
+
+function setMobileView(view) {
+  document.body.classList.toggle("mobile-view-compose", view === "compose");
+  document.body.classList.toggle("mobile-view-screening", view === "screening");
+  $("mobileNavCompose")?.classList.toggle("active", view === "compose");
+  $("mobileNavScreening")?.classList.toggle("active", view === "screening");
+  if (window.innerWidth <= 768) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 }
 
@@ -403,6 +414,10 @@ async function refreshJobs(selectId = null) {
 
     // Keep polling while any job is running
     const anyRunning = state.jobs.some((j) => j.status === "running" || j.status === "queued");
+    const dockDot = $("mobileDockDot");
+    if (dockDot) {
+      dockDot.className = "status-dot " + (anyRunning ? "running" : "done");
+    }
     if (anyRunning && !state.pollTimer) {
       state.pollTimer = setInterval(() => refreshJobs(), 2000);
     } else if (!anyRunning && state.pollTimer) {
@@ -646,4 +661,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("detailTabStoryboard").addEventListener("click", () => switchDetailTab("storyboard"));
   $("detailTabLogs").addEventListener("click", () => switchDetailTab("logs"));
   $("viewStoryboardJumpBtn").addEventListener("click", () => switchDetailTab("storyboard"));
+
+  setMobileView("compose");
+  $("mobileNavCompose")?.addEventListener("click", () => setMobileView("compose"));
+  $("mobileNavScreening")?.addEventListener("click", () => setMobileView("screening"));
 });

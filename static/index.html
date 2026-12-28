@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c0c0e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>BeatCut Studio — Beat-Synced Vertical Reel Generator</title>
   <meta name="description" content="Automatically discover reels and videos, grab any song, detect beats and drops, and render frame-accurate 1080x1920 beat-synced vertical reels." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -253,6 +256,17 @@
       </section>
     </aside>
   </main>
+
+  <!-- Mobile Bottom Navigation Dock (iPhone 13 mini / < 768px) -->
+  <nav class="mobile-dock" aria-label="Mobile view switcher">
+    <button id="mobileNavCompose" class="dock-btn active" type="button">
+      <span class="dock-label">Compose</span>
+    </button>
+    <button id="mobileNavScreening" class="dock-btn" type="button">
+      <span id="mobileDockDot" class="status-dot done"></span>
+      <span class="dock-label">Reels &amp; Live</span>
+    </button>
+  </nav>
 
   <script src="/static/app.js"></script>
 </body>
