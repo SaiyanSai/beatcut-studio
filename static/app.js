@@ -1,0 +1,649 @@
+/* BeatCut Studio — Frontend Controller */
+
+const PRAGYA_17_URLS = `1. https://www.instagram.com/reel/DhNT-1dA0a5/
+2. https://www.instagram.com/reel/DGCuKVFiObP/
+3. https://www.instagram.com/reel/DMKJw7HxeX_/
+4. https://www.instagram.com/p/DWyr22fj_Mh/
+5. https://www.instagram.com/reel/DThR_HbiF5k/
+6. https://www.instagram.com/reel/C_7gdAWSxUr/
+7. https://www.instagram.com/reel/DZ2B2RSgpYP/
+8. https://www.instagram.com/reel/DF2YqYyy-n6/
+9. https://www.instagram.com/reel/Dg7ztdtoZ_j/
+10. https://www.instagram.com/reel/DNzixFzUpdE/
+11. https://www.instagram.com/reel/DXtdL7kgXjF/
+12. https://www.instagram.com/reel/DaFsbYiziwM/
+13. https://www.instagram.com/reel/DT7umbdk7sQ/
+14. https://www.instagram.com/reel/DWJfUYAE4BF/
+15. https://www.instagram.com/reel/DY9jjdXobrS/
+16. https://www.instagram.com/reel/DWvrPdxAozW/
+17. https://www.instagram.com/p/DfJ0FL3oRl9/`;
+
+const state = {
+  sourceMode: "urls", // "urls" | "person"
+  selectedSong: null, // { title, artist, album, artwork, preview_url, uploaded_audio_path }
+  discoveredItems: [], // [{ url, platform, id, title, checked }]
+  jobs: [],
+  activeJobId: null,
+  pollTimer: null,
+  playingPreviewUrl: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/* ---------------- Soundtrack Search & Preview ---------------- */
+
+async function loadCuratedSongs() {
+  try {
+    const res = await fetch("/api/curated-songs");
+    const data = await res.json();
+    const wrap = $("curatedChips");
+    wrap.innerHTML = "";
+    (data.picks || []).forEach((p) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip";
+      btn.textContent = p.label;
+      btn.addEventListener("click", () => {
+        $("songSearchInput").value = p.query;
+        runSongSearch(p.query, true);
+      });
+      wrap.appendChild(btn);
+    });
+  } catch (e) {
+    console.error("Failed to load curated songs", e);
+  }
+}
+
+async function safeFetchJson(url, options = {}) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 140) || res.statusText}`);
+    throw new Error("Server returned non-JSON response");
+  }
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+async function runSongSearch(query, autoSelectFirst = false) {
+  const q = (query || $("songSearchInput").value).trim();
+  if (!q) return;
+  const btn = $("songSearchBtn");
+  btn.disabled = true;
+  btn.textContent = "Searching...";
+  try {
+    const data = await safeFetchJson(`/api/songs/search?q=${encodeURIComponent(q)}&limit=8`);
+    renderSongResults(data.results || []);
+    if (autoSelectFirst && data.results && data.results.length > 0) {
+      selectSong(data.results[0]);
+    }
+  } catch (err) {
+    showFormError(`Song search failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Search Song";
+  }
+}
+
+function renderSongResults(results) {
+  const box = $("songResults");
+  if (!results.length) {
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="helper-note">No matches found. Try another song name or upload MP3/WAV.</div>`;
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  results.forEach((song) => {
+    const card = document.createElement("div");
+    card.className = "song-card";
+    if (state.selectedSong && state.selectedSong.preview_url === song.preview_url) {
+      card.classList.add("selected");
+    }
+    card.innerHTML = `
+      <img class="song-art" src="${escapeHtml(song.artwork)}" alt="" loading="lazy" />
+      <div class="song-info">
+        <div class="song-title">${escapeHtml(song.title)}</div>
+        <div class="song-artist">${escapeHtml(song.artist)}</div>
+      </div>
+      <button class="play-mini" type="button" title="Preview 30s audio">&#9654;</button>
+    `;
+    const playBtn = card.querySelector(".play-mini");
+    playBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleAudioPreview(song.preview_url, playBtn);
+    });
+    card.addEventListener("click", () => {
+      selectSong(song);
+      box.querySelectorAll(".song-card").forEach((el) => el.classList.remove("selected"));
+      card.classList.add("selected");
+    });
+    box.appendChild(card);
+  });
+}
+
+function selectSong(song) {
+  state.selectedSong = song;
+  $("selectedTrackBar").classList.remove("hidden");
+  $("selectedTrackTitle").textContent = song.title || "Selected Track";
+  $("selectedTrackArtist").textContent = song.artist || song.album || "Ready for beat detection";
+  const art = $("selectedTrackArt");
+  if (song.artwork) {
+    art.src = song.artwork;
+    art.classList.remove("hidden");
+  } else {
+    art.classList.add("hidden");
+  }
+  $("previewSelectedBtn").classList.toggle("hidden", !song.preview_url);
+  updateRenderSummary();
+}
+
+function toggleAudioPreview(url, triggerBtn) {
+  const player = $("audioPreviewPlayer");
+  if (state.playingPreviewUrl === url && !player.paused) {
+    player.pause();
+    state.playingPreviewUrl = null;
+    if (triggerBtn) triggerBtn.innerHTML = "&#9654;";
+    $("previewSelectedBtn").textContent = "Preview";
+    return;
+  }
+  player.src = url;
+  player.play().catch(() => {});
+  state.playingPreviewUrl = url;
+  document.querySelectorAll(".play-mini").forEach((b) => (b.innerHTML = "&#9654;"));
+  if (triggerBtn && triggerBtn.classList.contains("play-mini")) {
+    triggerBtn.innerHTML = "&#9632;";
+  }
+  $("previewSelectedBtn").textContent = state.selectedSong?.preview_url === url ? "Stop" : "Preview";
+}
+
+async function handleAudioUpload(ev) {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const data = await safeFetchJson("/api/songs/upload", { method: "POST", body: fd });
+    selectSong({
+      title: data.title,
+      artist: `Uploaded Audio (${data.size_mb} MB)`,
+      uploaded_audio_path: data.uploaded_audio_path,
+      preview_url: "",
+      artwork: "",
+    });
+  } catch (err) {
+    showFormError(`Audio upload error: ${err.message}`);
+  } finally {
+    ev.target.value = "";
+  }
+}
+
+/* ---------------- Media Source Modes & Discovery ---------------- */
+
+function switchSourceMode(mode) {
+  state.sourceMode = mode;
+  $("tabUrls").classList.toggle("active", mode === "urls");
+  $("tabPerson").classList.toggle("active", mode === "person");
+  $("paneUrls").classList.toggle("hidden", mode !== "urls");
+  $("panePerson").classList.toggle("hidden", mode !== "person");
+  updateRenderSummary();
+}
+
+function countUrlsInTextarea() {
+  const txt = $("urlsTextarea").value;
+  const igMatches = txt.match(/instagram\.com\/(?:reel|p)\/[A-Za-z0-9_-]{6,20}/gi) || [];
+  const ytMatches = txt.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)[A-Za-z0-9_-]{11}/gi) || [];
+  const total = new Set([...igMatches.map((s) => s.toLowerCase()), ...ytMatches]).size;
+  $("urlCountLabel").textContent = `${total} link${total === 1 ? "" : "s"} detected (${igMatches.length} IG · ${ytMatches.length} YT)`;
+  updateRenderSummary();
+  return total;
+}
+
+async function runPersonDiscovery() {
+  const name = $("personNameInput").value.trim();
+  if (!name) {
+    showFormError("Enter a person's name to discover reels and videos.");
+    return;
+  }
+  const platforms = [];
+  if ($("platInstagram").checked) platforms.push("instagram");
+  if ($("platYoutube").checked) platforms.push("youtube");
+  if (!platforms.length) {
+    showFormError("Select at least one platform (Instagram or YouTube).");
+    return;
+  }
+
+  hideFormError();
+  const btn = $("discoverBtn");
+  btn.disabled = true;
+  btn.textContent = "Discovering...";
+  $("discoverStatus").textContent = `Searching ${platforms.join(" & ")} for "${name}"...`;
+
+  try {
+    const data = await safeFetchJson("/api/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        person_name: name,
+        platforms,
+        max_items: parseInt($("discoverCountSelect").value, 10) || 12,
+      }),
+    });
+
+    state.discoveredItems = (data.items || []).map((it) => ({ ...it, checked: true }));
+    renderDiscoveredList();
+    $("discoverStatus").textContent = state.discoveredItems.length
+      ? `Found ${state.discoveredItems.length} clips for "${name}". Uncheck any you want to skip, then click Generate.`
+      : `No clips found for "${name}". Try another spelling or paste direct URLs.`;
+    updateRenderSummary();
+  } catch (err) {
+    $("discoverStatus").textContent = `Discovery error: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Discover Clips";
+  }
+}
+
+function renderDiscoveredList() {
+  const box = $("discoveredList");
+  if (!state.discoveredItems.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  state.discoveredItems.forEach((item, idx) => {
+    const row = document.createElement("label");
+    row.className = "discovered-item";
+    const badgeCls = item.platform === "instagram" ? "ig" : "yt";
+    const badgeTxt = item.platform === "instagram" ? "IG" : "YT";
+    row.innerHTML = `
+      <input type="checkbox" ${item.checked ? "checked" : ""} />
+      <span class="platform-badge ${badgeCls}">${badgeTxt}</span>
+      <span class="discovered-title">${escapeHtml(item.title)}</span>
+      <a class="discovered-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener">open</a>
+    `;
+    const cb = row.querySelector("input");
+    cb.addEventListener("change", () => {
+      state.discoveredItems[idx].checked = cb.checked;
+      updateRenderSummary();
+    });
+    box.appendChild(row);
+  });
+}
+
+function updateRenderSummary() {
+  const songName = state.selectedSong?.title || $("songSearchInput").value.trim();
+  const pastedCount = ($("urlsTextarea").value.match(/https?:\/\/\S+/gi) || []).length;
+  const checkedDisc = state.discoveredItems.filter((x) => x.checked).length;
+  const personName = $("personNameInput").value.trim();
+
+  const parts = [];
+  parts.push(songName ? `Track: <strong>${escapeHtml(songName)}</strong>` : "No song chosen");
+  if (state.sourceMode === "urls") {
+    parts.push(`<strong>${pastedCount}</strong> pasted URL${pastedCount === 1 ? "" : "s"}`);
+  } else if (checkedDisc > 0) {
+    parts.push(`<strong>${checkedDisc}</strong> discovered clip${checkedDisc === 1 ? "" : "s"}`);
+  } else if (personName) {
+    parts.push(`Auto-discover <strong>${escapeHtml(personName)}</strong>`);
+  } else {
+    parts.push("No media source");
+  }
+  $("renderSummary").innerHTML = parts.join(" &nbsp;·&nbsp; ");
+}
+
+function showFormError(msg) {
+  const el = $("formError");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+
+function hideFormError() {
+  $("formError").classList.add("hidden");
+}
+
+/* ---------------- Create & Poll Jobs ---------------- */
+
+async function submitJob() {
+  hideFormError();
+  const songQuery = $("songSearchInput").value.trim();
+  if (!state.selectedSong && !songQuery) {
+    showFormError("Enter a song name, pick a track from search, or upload custom audio.");
+    return;
+  }
+
+  let urls = [];
+  let personName = "";
+  const platforms = [];
+  if ($("platInstagram").checked) platforms.push("instagram");
+  if ($("platYoutube").checked) platforms.push("youtube");
+
+  if (state.sourceMode === "urls") {
+    const raw = $("urlsTextarea").value.trim();
+    if (!raw) {
+      showFormError("Paste at least one Instagram or YouTube URL (or switch to Find by Person).");
+      return;
+    }
+    urls = raw.split(/\r?\n/).filter(Boolean);
+  } else {
+    const picked = state.discoveredItems.filter((i) => i.checked).map((i) => i.url);
+    if (picked.length > 0) {
+      urls = picked;
+    } else {
+      personName = $("personNameInput").value.trim();
+      if (!personName) {
+        showFormError("Enter a person's name or click Discover Clips first.");
+        return;
+      }
+    }
+  }
+
+  const payload = {
+    title: $("reelTitleInput").value.trim(),
+    song_query: songQuery,
+    song_preview_url: state.selectedSong?.preview_url || "",
+    song_title: state.selectedSong?.title || "",
+    song_artist: state.selectedSong?.artist || "",
+    song_album: state.selectedSong?.album || "",
+    song_artwork: state.selectedSong?.artwork || "",
+    uploaded_audio_path: state.selectedSong?.uploaded_audio_path || "",
+    urls,
+    person_name: personName,
+    platforms: platforms.length ? platforms : ["instagram", "youtube"],
+    max_items: parseInt($("discoverCountSelect").value, 10) || 12,
+    pacing: $("pacingSelect").value,
+    grade: $("gradeSelect").value,
+    pace_seconds: parseInt($("paceSecondsInput").value, 10) || 10,
+    max_retries: parseInt($("maxRetriesInput").value, 10) || 5,
+  };
+
+  const btn = $("generateReelBtn");
+  btn.disabled = true;
+  btn.textContent = "Launching...";
+  try {
+    const data = await safeFetchJson("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await refreshJobs(data.job_id);
+    switchDetailTab("queue");
+  } catch (err) {
+    showFormError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate Beat-Synced Reel";
+  }
+}
+
+async function refreshJobs(selectId = null) {
+  try {
+    const res = await fetch("/api/jobs");
+    const data = await res.json();
+    state.jobs = data.jobs || [];
+    if (selectId) {
+      state.activeJobId = selectId;
+    } else if (!state.activeJobId && state.jobs.length > 0) {
+      state.activeJobId = state.jobs[0].id;
+    }
+    renderJobsStrip();
+    const active = state.jobs.find((j) => j.id === state.activeJobId);
+    if (active) renderActiveJob(active);
+
+    // Keep polling while any job is running
+    const anyRunning = state.jobs.some((j) => j.status === "running" || j.status === "queued");
+    if (anyRunning && !state.pollTimer) {
+      state.pollTimer = setInterval(() => refreshJobs(), 2000);
+    } else if (!anyRunning && state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  } catch (e) {
+    console.error("Failed to fetch jobs", e);
+  }
+}
+
+function renderJobsStrip() {
+  const strip = $("jobsStrip");
+  strip.innerHTML = "";
+  state.jobs.forEach((job) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "job-pill" + (job.id === state.activeJobId ? " active" : "");
+    const dotCls = job.status === "done" ? "done" : job.status === "error" ? "error" : "running";
+    btn.innerHTML = `<span class="status-dot ${dotCls}"></span><span>${escapeHtml(job.title)}</span>`;
+    btn.addEventListener("click", () => {
+      state.activeJobId = job.id;
+      renderJobsStrip();
+      renderActiveJob(job);
+    });
+    strip.appendChild(btn);
+  });
+}
+
+function renderActiveJob(job) {
+  $("activeJobTitle").textContent = job.title || "Untitled Reel";
+  const songTxt = job.song?.title ? `${job.song.title}${job.song.artist ? " · " + job.song.artist : ""}` : "Preparing soundtrack";
+  $("activeJobSub").textContent = songTxt;
+  $("activeStageBadge").textContent = (job.stage || job.status || "ready").replace(/_/g, " ").toUpperCase();
+
+  const errBanner = $("jobErrorBanner");
+  if (job.error) {
+    errBanner.textContent = job.error;
+    errBanner.classList.remove("hidden");
+  } else {
+    errBanner.classList.add("hidden");
+  }
+
+  const player = $("reelPlayer");
+  const overlay = $("progressOverlay");
+  const actions = $("videoActions");
+
+  if (job.status === "done" && job.result?.video_url) {
+    overlay.classList.add("hidden");
+    player.classList.remove("hidden");
+    actions.classList.remove("hidden");
+    if (player.dataset.jobId !== job.id) {
+      player.src = job.result.video_url;
+      player.dataset.jobId = job.id;
+    }
+    const dl = $("downloadReelLink");
+    dl.href = job.result.video_url;
+    dl.download = `${job.id}.mp4`;
+  } else {
+    player.classList.add("hidden");
+    actions.classList.add("hidden");
+    overlay.classList.remove("hidden");
+    $("progressStageLabel").textContent = (job.stage || "queued").replace(/_/g, " ").toUpperCase();
+    $("progressPct").textContent = `${Math.round(job.progress || 0)}%`;
+    $("progressFill").style.width = `${Math.min(100, Math.max(0, job.progress || 0))}%`;
+  }
+
+  // Metrics
+  $("mBpm").textContent = job.beats?.tempo_bpm ? `${Math.round(job.beats.tempo_bpm)} BPM` : "—";
+  $("mCuts").textContent = job.result?.cuts ? `${job.result.cuts}` : "—";
+  $("mDur").textContent = job.result?.duration ? `${job.result.duration}s` : (job.beats?.duration ? `${job.beats.duration.toFixed(1)}s` : "—");
+  $("mSize").textContent = job.result?.size_mb ? `${job.result.size_mb} MB` : "—";
+
+  // Beat Waveform
+  if (job.beats && job.beats.waveform && job.beats.waveform.length) {
+    $("waveformBox").classList.remove("hidden");
+    const drops = (job.beats.drops || []).map((d) => `${Number(d).toFixed(1)}s`).join(" · ");
+    $("dropsLabel").textContent = drops ? `Drops: ${drops}` : `${job.beats.beat_count || 0} beats`;
+    drawWaveform(job.beats);
+  } else {
+    $("waveformBox").classList.add("hidden");
+  }
+
+  // Queue & Retry Telemetry
+  const qList = $("queueList");
+  if (job.items && job.items.length) {
+    qList.innerHTML = job.items
+      .map(
+        (it) => `
+        <div class="queue-row">
+          <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
+            <span class="platform-badge ${it.platform === "instagram" ? "ig" : "yt"}">${it.platform === "instagram" ? "IG" : "YT"}</span>
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.id)}</span>
+          </div>
+          <span class="queue-status ${escapeHtml(it.status)}" title="${escapeHtml(it.detail)}">${escapeHtml(it.detail)}</span>
+        </div>`
+      )
+      .join("");
+  } else {
+    qList.innerHTML = `<div class="helper-note">${
+      job.status === "done"
+        ? `Built from ${job.result?.sources_used || 17} source posts.`
+        : "Waiting for URL discovery / download queue..."
+    }</div>`;
+  }
+
+  // Storyboard
+  const sbImg = $("storyboardImg");
+  const sbEmpty = $("storyboardEmpty");
+  if (job.status === "done" && job.result?.storyboard_url) {
+    if (sbImg.dataset.jobId !== job.id) {
+      sbImg.src = job.result.storyboard_url;
+      sbImg.dataset.jobId = job.id;
+    }
+    sbImg.classList.remove("hidden");
+    sbEmpty.classList.add("hidden");
+  } else {
+    sbImg.classList.add("hidden");
+    sbEmpty.classList.remove("hidden");
+  }
+
+  // Logs
+  const logBox = $("logBox");
+  logBox.innerHTML = (job.logs || [])
+    .map(
+      (l) =>
+        `<div class="log-line ${escapeHtml(l.level)}">[${escapeHtml(l.ts)}] ${escapeHtml(l.msg)}</div>`
+    )
+    .join("");
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function drawWaveform(beats) {
+  const canvas = $("beatCanvas");
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const wf = beats.waveform || [];
+  if (!wf.length) return;
+  const dur = beats.duration || 30.0;
+  const barW = w / wf.length;
+
+  // Draw RMS energy bars
+  wf.forEach((v, i) => {
+    const bh = Math.max(4, v * (h - 14));
+    const x = i * barW;
+    const y = h - bh;
+    ctx.fillStyle = "rgba(244, 241, 234, 0.28)";
+    ctx.fillRect(x + 1, y, Math.max(1.5, barW - 2), bh);
+  });
+
+  // Draw beat tick marks along bottom
+  ctx.fillStyle = "rgba(230, 162, 60, 0.45)";
+  (beats.beat_times || []).forEach((bt) => {
+    const x = (bt / dur) * w;
+    ctx.fillRect(x, h - 6, 1.5, 6);
+  });
+
+  // Highlight major musical drops
+  (beats.drops || []).forEach((dt) => {
+    const x = (dt / dur) * w;
+    ctx.strokeStyle = "#f4bd62";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+    ctx.stroke();
+
+    ctx.fillStyle = "#f4bd62";
+    ctx.beginPath();
+    ctx.arc(x, 6, 4, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+function switchDetailTab(which) {
+  $("detailTabQueue").classList.toggle("active", which === "queue");
+  $("detailTabStoryboard").classList.toggle("active", which === "storyboard");
+  $("detailTabLogs").classList.toggle("active", which === "logs");
+  $("detailQueue").classList.toggle("hidden", which !== "queue");
+  $("detailStoryboard").classList.toggle("hidden", which !== "storyboard");
+  $("detailLogs").classList.toggle("hidden", which !== "logs");
+}
+
+/* ---------------- Wire Event Listeners ---------------- */
+
+document.addEventListener("DOMContentLoaded", () => {
+  loadCuratedSongs();
+  refreshJobs();
+
+  $("songSearchBtn").addEventListener("click", () => runSongSearch());
+  $("songSearchInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runSongSearch();
+    }
+  });
+  $("songSearchInput").addEventListener("input", updateRenderSummary);
+  $("audioUploadInput").addEventListener("change", handleAudioUpload);
+
+  $("previewSelectedBtn").addEventListener("click", () => {
+    if (state.selectedSong?.preview_url) {
+      toggleAudioPreview(state.selectedSong.preview_url, $("previewSelectedBtn"));
+    }
+  });
+  $("clearTrackBtn").addEventListener("click", () => {
+    state.selectedSong = null;
+    $("selectedTrackBar").classList.add("hidden");
+    $("audioPreviewPlayer").pause();
+    document.querySelectorAll(".song-card").forEach((el) => el.classList.remove("selected"));
+    updateRenderSummary();
+  });
+
+  $("tabUrls").addEventListener("click", () => switchSourceMode("urls"));
+  $("tabPerson").addEventListener("click", () => switchSourceMode("person"));
+
+  $("urlsTextarea").addEventListener("input", countUrlsInTextarea);
+  $("loadPragyaPresetBtn").addEventListener("click", () => {
+    $("urlsTextarea").value = PRAGYA_17_URLS;
+    countUrlsInTextarea();
+  });
+  $("clearUrlsBtn").addEventListener("click", () => {
+    $("urlsTextarea").value = "";
+    countUrlsInTextarea();
+  });
+
+  $("discoverBtn").addEventListener("click", runPersonDiscovery);
+  $("personNameInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runPersonDiscovery();
+    }
+  });
+  $("personNameInput").addEventListener("input", updateRenderSummary);
+
+  $("generateReelBtn").addEventListener("click", submitJob);
+
+  $("detailTabQueue").addEventListener("click", () => switchDetailTab("queue"));
+  $("detailTabStoryboard").addEventListener("click", () => switchDetailTab("storyboard"));
+  $("detailTabLogs").addEventListener("click", () => switchDetailTab("logs"));
+  $("viewStoryboardJumpBtn").addEventListener("click", () => switchDetailTab("storyboard"));
+});

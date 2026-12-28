@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BeatCut Studio — Beat-Synced Vertical Reel Generator</title>
+  <meta name="description" content="Automatically discover reels and videos, grab any song, detect beats and drops, and render frame-accurate 1080x1920 beat-synced vertical reels." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23141418'/%3E%3Cpath d='M10 8l14 8-14 8V8z' fill='%23e6a23c'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>BeatCut Studio</h1>
+      <span class="brand-sub">Automated Beat-Sync Reel Engine</span>
+    </div>
+    <div class="topbar-meta">
+      <span class="spec-tag">1080×1920 · 30 FPS</span>
+      <span class="spec-tag">LIBROSA HPSS · FFMPEG</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Studio Composer -->
+    <div class="composer-stack">
+
+      <!-- 01 Soundtrack -->
+      <section class="panel" aria-labelledby="sec-song">
+        <div class="section-header">
+          <div class="section-title">
+            <span class="step-num">01</span>
+            <h2 id="sec-song">Soundtrack &amp; Beat Source</h2>
+          </div>
+          <label class="upload-inline" for="audioUploadInput">
+            <span>Upload MP3 / WAV</span>
+            <input id="audioUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac" class="hidden" />
+          </label>
+        </div>
+
+        <div class="input-row">
+          <input id="songSearchInput" type="text" placeholder="Type any song name (e.g. Kaavaalaa, Arabic Kuthu, Vaathi Coming, Naa Ready)..." autocomplete="off" />
+          <button id="songSearchBtn" class="btn" type="button">Search Song</button>
+        </div>
+
+        <div id="curatedChips" class="chip-row" aria-label="Quick Tamil upbeat tracks"></div>
+        <div id="songResults" class="song-results hidden"></div>
+
+        <div id="selectedTrackBar" class="selected-track-bar hidden">
+          <div class="selected-track-meta">
+            <img id="selectedTrackArt" class="song-art hidden" alt="Track artwork" />
+            <div class="song-info">
+              <div class="selected-track-label">Active Track</div>
+              <div id="selectedTrackTitle" class="song-title"></div>
+              <div id="selectedTrackArtist" class="song-artist"></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button id="previewSelectedBtn" class="btn btn-sm" type="button">Preview</button>
+            <button id="clearTrackBtn" class="btn btn-ghost" type="button">Clear</button>
+          </div>
+        </div>
+        <audio id="audioPreviewPlayer" class="hidden"></audio>
+      </section>
+
+      <!-- 02 Media Sources -->
+      <section class="panel" aria-labelledby="sec-sources">
+        <div class="section-header">
+          <div class="section-title">
+            <span class="step-num">02</span>
+            <h2 id="sec-sources">Media Sources</h2>
+          </div>
+          <div class="tabs" role="tablist">
+            <button id="tabUrls" class="tab-btn active" type="button" role="tab" aria-selected="true">Paste URLs</button>
+            <button id="tabPerson" class="tab-btn" type="button" role="tab" aria-selected="false">Find by Person</button>
+          </div>
+        </div>
+
+        <!-- Paste URLs Pane -->
+        <div id="paneUrls">
+          <textarea id="urlsTextarea" placeholder="Paste Instagram Reel / Post URLs or YouTube Shorts / Video URLs (numbered lists work too)...&#10;&#10;1. https://www.instagram.com/reel/...&#10;2. https://www.youtube.com/shorts/..."></textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:9px;gap:10px;flex-wrap:wrap;">
+            <span id="urlCountLabel" class="helper-note">0 links detected</span>
+            <div style="display:flex;gap:8px;">
+              <button id="loadPragyaPresetBtn" class="btn btn-sm" type="button">Load 17 Pragya Nagra Links</button>
+              <button id="clearUrlsBtn" class="btn btn-ghost" type="button">Clear</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Discover by Person Pane -->
+        <div id="panePerson" class="hidden">
+          <div class="discover-controls">
+            <input id="personNameInput" type="text" placeholder="Enter a person's name (e.g. Pragya Nagra, Samantha, Vijay Thalapathy)..." />
+            <select id="discoverCountSelect" aria-label="Max clips to discover" style="width:115px;">
+              <option value="8">8 clips</option>
+              <option value="12" selected>12 clips</option>
+              <option value="16">16 clips</option>
+              <option value="20">20 clips</option>
+            </select>
+            <button id="discoverBtn" class="btn" type="button">Discover Clips</button>
+          </div>
+
+          <div class="platform-checks">
+            <label><input id="platInstagram" type="checkbox" checked /> Instagram Reels &amp; Posts</label>
+            <label><input id="platYoutube" type="checkbox" checked /> YouTube Shorts &amp; Videos</label>
+          </div>
+
+          <div id="discoverStatus" class="helper-note" style="margin-top:10px;">
+            Search automatically finds relevant reels &amp; shorts. You can cherry-pick discovered links or launch directly.
+          </div>
+          <div id="discoveredList" class="discovered-list hidden"></div>
+        </div>
+      </section>
+
+      <!-- 03 Cut Rhythm & Resilience -->
+      <section class="panel" aria-labelledby="sec-settings">
+        <div class="section-header">
+          <div class="section-title">
+            <span class="step-num">03</span>
+            <h2 id="sec-settings">Edit Rhythm &amp; Rate-Limit Guard</h2>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <div class="field">
+            <label for="reelTitleInput">Project Title (optional)</label>
+            <input id="reelTitleInput" type="text" placeholder="Auto-generated from person &amp; song" />
+          </div>
+          <div class="field">
+            <label for="pacingSelect">Beat-Sync Pacing</label>
+            <select id="pacingSelect">
+              <option value="dynamic" selected>Dynamic · Build, Drops &amp; Bursts</option>
+              <option value="fast">Fast Montage · 1–2 Beat Cuts</option>
+              <option value="chill">Smooth Groove · 2–3 Beat Holds</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="gradeSelect">Visual Color Grade</label>
+            <select id="gradeSelect">
+              <option value="cinematic" selected>Cinematic Contrast &amp; Subtle Vignette</option>
+              <option value="vibrant">Vibrant Festival Pop</option>
+              <option value="natural">Natural (Unaltered Color)</option>
+            </select>
+          </div>
+          <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div>
+              <label for="paceSecondsInput">IG Cooldown (sec)</label>
+              <input id="paceSecondsInput" type="number" min="2" max="30" value="10" />
+            </div>
+            <div>
+              <label for="maxRetriesInput">Max 429 Retries</label>
+              <input id="maxRetriesInput" type="number" min="1" max="8" value="5" />
+            </div>
+          </div>
+        </div>
+
+        <div id="formError" class="error-banner hidden" style="margin-top:14px;"></div>
+
+        <div class="render-bar">
+          <div id="renderSummary" class="render-summary">
+            Select a song and add URLs or a person's name to start.
+          </div>
+          <button id="generateReelBtn" class="btn btn-primary" type="button">Generate Beat-Synced Reel</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Column: Screening Room & Live Pipeline -->
+    <aside class="screening-column" aria-label="Screening room and pipeline monitor">
+      <div id="jobsStrip" class="jobs-strip"></div>
+
+      <section class="panel">
+        <div class="stage-header">
+          <div>
+            <div id="activeJobTitle" class="stage-title">Screening Room</div>
+            <div id="activeJobSub" class="stage-sub">Select a render or launch a new reel</div>
+          </div>
+          <span id="activeStageBadge" class="spec-tag">READY</span>
+        </div>
+
+        <div id="jobErrorBanner" class="error-banner hidden"></div>
+
+        <!-- 9:16 Preview / Progress Stage -->
+        <div class="video-shell">
+          <video id="reelPlayer" controls playsinline class="hidden"></video>
+          <div id="progressOverlay" class="progress-overlay">
+            <div id="progressStageLabel" class="progress-stage">STANDBY</div>
+            <div id="progressPct" class="progress-pct">0%</div>
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill" style="width:0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="videoActions" class="action-row hidden">
+          <a id="downloadReelLink" class="btn btn-primary btn-sm" download>Download MP4</a>
+          <button id="viewStoryboardJumpBtn" class="btn btn-sm" type="button">Inspect Storyboard</button>
+        </div>
+
+        <!-- Metrics Strip -->
+        <div class="metrics-row">
+          <div class="metric">
+            <div class="metric-label">Tempo</div>
+            <div id="mBpm" class="metric-value">—</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Cuts</div>
+            <div id="mCuts" class="metric-value">—</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Duration</div>
+            <div id="mDur" class="metric-value">—</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Size</div>
+            <div id="mSize" class="metric-value">—</div>
+          </div>
+        </div>
+
+        <!-- Beat & Drop Waveform -->
+        <div id="waveformBox" class="waveform-box hidden">
+          <div class="waveform-head">
+            <span>AUDIO ENERGY &amp; DROP LOCK</span>
+            <span id="dropsLabel">Drops: —</span>
+          </div>
+          <canvas id="beatCanvas" width="600" height="112"></canvas>
+        </div>
+
+        <!-- Detail Sub-tabs -->
+        <div class="tabs" role="tablist">
+          <button id="detailTabQueue" class="tab-btn active" type="button">Downloads &amp; Retries</button>
+          <button id="detailTabStoryboard" class="tab-btn" type="button">Storyboard</button>
+          <button id="detailTabLogs" class="tab-btn" type="button">Pipeline Log</button>
+        </div>
+
+        <div id="detailQueue" class="detail-pane">
+          <div id="queueList" class="queue-list">
+            <div class="helper-note">Per-link download &amp; rate-limit retry telemetry appears here during renders.</div>
+          </div>
+        </div>
+
+        <div id="detailStoryboard" class="detail-pane hidden">
+          <img id="storyboardImg" class="storyboard-img hidden" alt="Beat-synced cut storyboard" />
+          <div id="storyboardEmpty" class="helper-note">Storyboard contact sheet renders automatically with every finished reel.</div>
+        </div>
+
+        <div id="detailLogs" class="detail-pane hidden">
+          <div id="logBox" class="log-box"></div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
