@@ -197,7 +197,7 @@ def _call_gemini(api_key: str, sys_prompt: str, user_prompt: str, n_lines: int) 
         }).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=18) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             txt = data["candidates"][0]["content"]["parts"][0]["text"]
             lines = _extract_lines(txt, n_lines)
@@ -263,7 +263,6 @@ def _generate_via_cloud_llm(
     configured_err = ""
 
     # 1. Configured Free Cloud Provider (Gemini / Groq / OpenRouter / OpenAI)
-    deadline = time.monotonic() + 7.5
     if key:
         if prov == "gemini":
             lines, label, err = _call_gemini(key, sys_prompt, user_prompt, n_lines)
@@ -272,13 +271,10 @@ def _generate_via_cloud_llm(
             configured_err = err
         elif prov == "groq":
             for model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
-                rem = deadline - time.monotonic()
-                if rem < 2.0:
-                    break
                 try:
                     lines = _call_openai_compat(
                         "https://api.groq.com/openai/v1/chat/completions",
-                        model, sys_prompt, user_prompt, n_lines, api_key=key, timeout=max(3, int(rem)),
+                        model, sys_prompt, user_prompt, n_lines, api_key=key, timeout=18,
                     )
                     if lines:
                         return lines, f"groq ({model})", ""
@@ -288,15 +284,12 @@ def _generate_via_cloud_llm(
                     configured_err = f"groq/{model}: {exc}"
         elif prov == "openrouter":
             for model in ("google/gemma-3-27b-it:free", "meta-llama/llama-3.3-70b-instruct:free"):
-                rem = deadline - time.monotonic()
-                if rem < 2.0:
-                    break
                 try:
                     lines = _call_openai_compat(
                         "https://openrouter.ai/api/v1/chat/completions",
                         model, sys_prompt, user_prompt, n_lines, api_key=key,
                         extra_headers={"HTTP-Referer": "https://beatcut.studio", "X-Title": "BeatCut Studio"},
-                        timeout=max(3, int(rem)),
+                        timeout=18,
                     )
                     if lines:
                         return lines, f"openrouter ({model})", ""
@@ -308,7 +301,7 @@ def _generate_via_cloud_llm(
             try:
                 lines = _call_openai_compat(
                     "https://api.openai.com/v1/chat/completions",
-                    "gpt-4o-mini", sys_prompt, user_prompt, n_lines, api_key=key, timeout=7,
+                    "gpt-4o-mini", sys_prompt, user_prompt, n_lines, api_key=key, timeout=18,
                 )
                 if lines:
                     return lines, "openai (gpt-4o-mini)", ""
@@ -319,7 +312,7 @@ def _generate_via_cloud_llm(
 
         return None, "error", f"Configured {prov} API key failed ({configured_err}). Check your key or quota in Section 03."
 
-    # 2. Keyless Free Cloud Endpoint (Pollinations fast — strict 7s timeout for reverse proxies)
+    # 2. Keyless Free Cloud Endpoint (Pollinations fast)
     err_txt = ""
     try:
         lines = _call_openai_compat(
@@ -328,7 +321,7 @@ def _generate_via_cloud_llm(
             sys_prompt,
             user_prompt,
             n_lines,
-            timeout=7,
+            timeout=18,
             include_seed=True,
         )
         if lines:

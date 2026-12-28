@@ -674,6 +674,42 @@ def api_llm_config_delete() -> dict[str, Any]:
     return save_llm_config("", "")
 
 
+ASYNC_TASKS: dict[str, dict[str, Any]] = {}
+ASYNC_LOCK = threading.Lock()
+
+
+def _spawn_async_task(fn, *args, **kwargs) -> str:
+    task_id = uuid.uuid4().hex[:12]
+    with ASYNC_LOCK:
+        # Keep only the most recent 100 lightweight tasks in memory
+        if len(ASYNC_TASKS) > 100:
+            oldest = list(ASYNC_TASKS.keys())[:25]
+            for k in oldest:
+                ASYNC_TASKS.pop(k, None)
+        ASYNC_TASKS[task_id] = {"status": "running", "result": None, "error": None}
+
+    def _worker() -> None:
+        try:
+            res = fn(*args, **kwargs)
+            with ASYNC_LOCK:
+                ASYNC_TASKS[task_id] = {"status": "done", "result": res, "error": None}
+        except Exception as exc:
+            with ASYNC_LOCK:
+                ASYNC_TASKS[task_id] = {"status": "error", "result": None, "error": str(exc)}
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return task_id
+
+
+@app.get("/api/tasks/{task_id}")
+def api_get_async_task(task_id: str) -> dict[str, Any]:
+    with ASYNC_LOCK:
+        task = ASYNC_TASKS.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found or expired.")
+    return task
+
+
 @app.post("/api/captions/generate")
 def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
     sample = req.sample_caption.strip()
@@ -691,17 +727,33 @@ def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
     )
 
 
+@app.post("/api/captions/start")
+def api_start_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
+    sample = req.sample_caption.strip()
+    if not sample:
+        raise HTTPException(status_code=400, detail="Please enter a sample caption first.")
+    dur = round(float(req.time_limit_minutes) * 60.0, 2) if req.time_limit_minutes else req.duration
+    beats_stub = {"duration": dur, "drops": req.drops}
+    task_id = _spawn_async_task(
+        generate_story_captions,
+        sample_caption=sample,
+        beats_info=beats_stub,
+        person_name=req.person_name,
+        song_title=req.song_title,
+        language_mode=req.language_mode,
+        variation=req.variation,
+    )
+    return {"task_id": task_id, "status": "running"}
+
+
 @app.post("/api/parse-urls")
 def api_parse_urls(req: ParseUrlsRequest) -> dict[str, Any]:
     items = parse_urls_from_text(req.text)
     return {"count": len(items), "items": items}
 
 
-@app.post("/api/discover")
-def api_discover(req: DiscoverRequest) -> dict[str, Any]:
+def _do_discover(req: DiscoverRequest) -> dict[str, Any]:
     name = req.person_name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Please enter a person's name or topic.")
     res = discover_by_person(
         name,
         platforms=req.platforms,
@@ -716,6 +768,21 @@ def api_discover(req: DiscoverRequest) -> dict[str, Any]:
         "seen_total": res["seen_total"],
         "wrapped": res["wrapped"],
     }
+
+
+@app.post("/api/discover")
+def api_discover(req: DiscoverRequest) -> dict[str, Any]:
+    if not req.person_name.strip():
+        raise HTTPException(status_code=400, detail="Please enter a person's name or topic.")
+    return _do_discover(req)
+
+
+@app.post("/api/discover/start")
+def api_discover_start(req: DiscoverRequest) -> dict[str, Any]:
+    if not req.person_name.strip():
+        raise HTTPException(status_code=400, detail="Please enter a person's name or topic.")
+    task_id = _spawn_async_task(_do_discover, req)
+    return {"task_id": task_id, "status": "running"}
 
 
 @app.post("/api/discover/reset")

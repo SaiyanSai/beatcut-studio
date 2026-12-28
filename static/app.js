@@ -214,6 +214,24 @@ function countUrlsInTextarea() {
   return total;
 }
 
+async function runAsyncApiTask(startUrl, payload, timeoutMs = 45000) {
+  const started = await safeFetchJson(startUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const taskId = started.task_id;
+  if (!taskId) throw new Error("Failed to start background task.");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 650));
+    const st = await safeFetchJson(`/api/tasks/${encodeURIComponent(taskId)}`);
+    if (st.status === "done") return st.result;
+    if (st.status === "error") throw new Error(st.error || "Task failed.");
+  }
+  throw new Error("Request timed out waiting for results.");
+}
+
 async function runPersonDiscovery() {
   const name = $("personNameInput").value.trim();
   if (!name) {
@@ -235,16 +253,12 @@ async function runPersonDiscovery() {
   $("discoverStatus").textContent = `Searching ${platforms.join(" & ")} for fresh unseen clips of "${name}"...`;
 
   try {
-    const data = await safeFetchJson("/api/discover", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        person_name: name,
-        platforms,
-        max_items: parseInt($("discoverCountSelect").value, 10) || 12,
-        exclude_ids: state.discoveredItems.map((i) => i.id),
-        fresh: true,
-      }),
+    const data = await runAsyncApiTask("/api/discover/start", {
+      person_name: name,
+      platforms,
+      max_items: parseInt($("discoverCountSelect").value, 10) || 12,
+      exclude_ids: state.discoveredItems.map((i) => i.id),
+      fresh: true,
     });
 
     state.discoveredItems = (data.items || []).map((it) => ({ ...it, checked: true }));
@@ -782,17 +796,13 @@ async function generateStoryPreview(incrementVariation = false) {
   try {
     const mins = Math.min(5, Math.max(0.25, parseFloat($("timeLimitMinutesInput")?.value) || 0.5));
     const langMode = $("captionLangSelect")?.value || "auto";
-    const data = await safeFetchJson("/api/captions/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sample_caption: sample,
-        person_name: $("personNameInput")?.value.trim() || "",
-        song_title: state.selectedSong?.title || $("songSearchInput")?.value.trim() || "",
-        language_mode: langMode,
-        time_limit_minutes: mins,
-        variation: state.captionVariation,
-      }),
+    const data = await runAsyncApiTask("/api/captions/start", {
+      sample_caption: sample,
+      person_name: $("personNameInput")?.value.trim() || "",
+      song_title: state.selectedSong?.title || $("songSearchInput")?.value.trim() || "",
+      language_mode: langMode,
+      time_limit_minutes: mins,
+      variation: state.captionVariation,
     });
     const captions = data.captions || [];
     const badge = $("captionToneBadge");
