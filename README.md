@@ -65,17 +65,23 @@ Automated beat-synced **9:16 vertical reel generator** (`1080×1920 @ 30 fps`). 
 
 ---
 
-## Access From Your Phone via Cloudflare Tunnel (HTTP/2 + QR Code)
+## Access From Your Phone via HTTPS Tunnel + QR Code
 
-If you want to open BeatCut Studio from a phone on cellular or a mobile hotspot (where QUIC/UDP can be blocked), run the included Cloudflare HTTP/2 tunnel launcher — it prints a **scannable QR code** directly in your terminal (and saves `data/tunnel_qr.png`):
+Run the included tunnel launcher to expose BeatCut Studio over HTTPS and print a **scannable QR code** directly in your terminal (and save `data/tunnel_qr.png`):
 
-1. Install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).
-2. Run the tunnel launcher (it auto-starts the BeatCut Studio server if port `8000` isn't running yet):
-   ```bash
-   python3 tunnel.py
-   ```
-   *(Already running `uvicorn` separately? Pass `--no-server`. On a light-background terminal, pass `--no-invert`.)*
-3. Point your phone camera at the QR code printed in the terminal (or open the printed `https://<random-subdomain>.trycloudflare.com` link).
+```bash
+python3 tunnel.py
+```
+
+- **Default provider (`serveo`):** Uses built-in `ssh` (`*.serveousercontent.com`) with a valid **Let's Encrypt wildcard TLS certificate** trusted natively by iOS Safari — avoiding `*.trycloudflare.com` certificate errors caused by mobile carriers/ISPs or quick-tunnel propagation delays. No extra binaries required.
+- **Alternative providers:**
+  ```bash
+  python3 tunnel.py --provider cloudflared   # Cloudflare Quick Tunnel over HTTP/2
+  python3 tunnel.py --provider localhost.run # SSH tunnel via *.lhr.life
+  ```
+- **Useful flags:** `--no-server` (if `uvicorn` is already running), `--no-invert` (for light-background terminals), `--port 8000`.
+
+Point your iPhone / phone camera at the printed QR code to open BeatCut Studio immediately.
 
 ---
 
@@ -84,7 +90,7 @@ If you want to open BeatCut Studio from a phone on cellular or a mobile hotspot 
 ```text
 beatcut-studio/
 ├── app.py                  # FastAPI server, job queue, REST API & MP4 streaming
-├── tunnel.py               # Cloudflare HTTP/2 tunnel launcher with terminal & PNG QR code
+├── tunnel.py               # HTTPS tunnel launcher (Serveo/Cloudflare) with terminal & PNG QR code
 ├── requirements.txt        # Python dependencies
 ├── services/
 │   ├── music.py            # Song search, audio transcoding & librosa HPSS beat/drop detection
