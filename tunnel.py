@@ -143,12 +143,15 @@ def start_uvicorn(port: int) -> subprocess.Popen[str]:
     return subprocess.Popen(cmd, cwd=str(BASE_DIR))
 
 
-def build_tunnel_command(provider: str, host: str, port: int, protocol: str) -> list[str]:
+def build_tunnel_command(
+    provider: str, host: str, port: int, protocol: str, subdomain: str = ""
+) -> list[str]:
     """Construct the subprocess command for the selected tunnel provider."""
     if provider == "serveo":
         ssh_bin = shutil.which("ssh")
         if not ssh_bin:
             raise FileNotFoundError("'ssh' was not found on PATH.")
+        remote_spec = f"{subdomain}:80:{host}:{port}" if subdomain else f"80:{host}:{port}"
         return [
             ssh_bin,
             "-T",
@@ -156,9 +159,9 @@ def build_tunnel_command(provider: str, host: str, port: int, protocol: str) -> 
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "TCPKeepAlive=yes",
             "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2",
+            "-o", "ServerAliveCountMax=3",
             "-o", "ExitOnForwardFailure=yes",
-            "-R", f"80:{host}:{port}",
+            "-R", remote_spec,
             "serveo.net",
         ]
 
