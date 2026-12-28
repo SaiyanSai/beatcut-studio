@@ -124,8 +124,8 @@ def download_song_to_wav(preview_url: str, cache_dir: str, track_label: str = "t
     return wav_path
 
 
-def transcode_uploaded_audio(src_path: str, cache_dir: str, max_duration: float = 45.0) -> str:
-    """Convert any user-uploaded MP3/WAV/M4A to clean stereo WAV (capped at max_duration if desired)."""
+def transcode_uploaded_audio(src_path: str, cache_dir: str, max_duration: float = 300.0) -> str:
+    """Convert any user-uploaded MP3/WAV/M4A to clean stereo WAV (up to 5 minutes)."""
     os.makedirs(cache_dir, exist_ok=True)
     base = os.path.splitext(os.path.basename(src_path))[0]
     wav_path = os.path.join(cache_dir, f"{base}_norm.wav")
@@ -138,6 +138,61 @@ def transcode_uploaded_audio(src_path: str, cache_dir: str, max_duration: float 
     ]
     subprocess.run(cmd, check=True)
     return wav_path
+
+
+def prepare_audio_for_duration(wav_path: str, target_seconds: float, out_dir: str) -> str:
+    """
+    Trim or seamlessly crossfade-loop a WAV track to match target_seconds (e.g. 0.5–5.0 minutes).
+    """
+    target_seconds = max(8.0, min(300.0, float(target_seconds)))
+    y_dur = float(librosa.get_duration(path=wav_path))
+    if abs(y_dur - target_seconds) <= 0.6:
+        return wav_path
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_wav = os.path.join(out_dir, f"track_{int(round(target_seconds))}s.wav")
+
+    if y_dur >= target_seconds:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", wav_path,
+                "-t", f"{target_seconds:.3f}",
+                "-ar", "44100", "-ac", "2",
+                out_wav,
+            ],
+            check=True,
+        )
+        return out_wav
+
+    # Seamless crossfade loop when target_seconds > audio duration (e.g. 30s preview -> 1.5 min reel)
+    fade_s = min(1.2, max(0.35, y_dur * 0.04))
+    step = max(2.0, y_dur - fade_s)
+    loops = max(2, int(np.ceil((target_seconds - fade_s) / step)) + 1)
+    loops = min(loops, 12)
+
+    inputs: list[str] = []
+    for _ in range(loops):
+        inputs.extend(["-i", wav_path])
+
+    filters: list[str] = []
+    prev_label = "0:a"
+    for i in range(1, loops):
+        out_label = f"xf{i}"
+        filters.append(f"[{prev_label}][{i}:a]acrossfade=d={fade_s:.2f}:c1=tri:c2=tri[{out_label}]")
+        prev_label = out_label
+    filters.append(f"[{prev_label}]atrim=0:{target_seconds:.3f},asetpts=PTS-STARTPTS[aout]")
+
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", "[aout]",
+        "-ar", "44100", "-ac", "2",
+        out_wav,
+    ]
+    subprocess.run(cmd, check=True)
+    return out_wav
 
 
 def analyze_beats(wav_path: str, cache_json: str | None = None) -> dict[str, Any]:
@@ -187,11 +242,12 @@ def analyze_beats(wav_path: str, cache_json: str | None = None) -> dict[str, Any
         drop_candidates.append((score, t, bs))
 
     drop_candidates.sort(reverse=True)
+    max_drops = max(3, min(10, int(round(duration / 11.0))))
     drops: list[float] = []
     for sc, t, bs in drop_candidates:
         if all(abs(t - d) >= 4.0 for d in drops):
             drops.append(round(t, 4))
-        if len(drops) >= 3:
+        if len(drops) >= max_drops:
             break
     drops.sort()
 

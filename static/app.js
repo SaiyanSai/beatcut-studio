@@ -25,6 +25,7 @@ const state = {
   captionStory: [], // [{ index, beat_label, t_start, t_end, text }]
   captionVariation: 0,
   ytHasCookies: false,
+  cachedVideoFiles: {}, // jobId -> File (for instant synchronous iOS navigator.share)
   jobs: [],
   activeJobId: null,
   pollTimer: null,
@@ -359,6 +360,8 @@ async function submitJob() {
     return;
   }
 
+  const timeLimitMins = Math.min(5, Math.max(0.25, parseFloat($("timeLimitMinutesInput")?.value) || 0.5));
+
   const payload = {
     title: $("reelTitleInput").value.trim(),
     song_query: songQuery,
@@ -372,6 +375,7 @@ async function submitJob() {
     person_name: personName,
     platforms: platforms.length ? platforms : ["instagram"],
     max_items: parseInt($("discoverCountSelect").value, 10) || 12,
+    time_limit_minutes: timeLimitMins,
     pacing: $("pacingSelect").value,
     grade: $("gradeSelect").value,
     pace_seconds: parseInt($("paceSecondsInput").value, 10) || 10,
@@ -487,6 +491,8 @@ function renderActiveJob(job) {
     if (player.dataset.jobId !== job.id) {
       player.src = job.result.video_url;
       player.dataset.jobId = job.id;
+      if ($("savePhotosBtn")) $("savePhotosBtn").textContent = "Save to iPhone Photos";
+      $("savePhotosHint")?.classList.add("hidden");
     }
     const dl = $("downloadReelLink");
     dl.href = job.result.video_url;
@@ -681,6 +687,10 @@ async function generateStoryPreview(incrementVariation = false) {
     return;
   }
   hideFormError();
+  // Auto-enable captions toggle whenever the user generates a caption story
+  const toggle = $("enableCaptionsToggle");
+  if (toggle && !toggle.checked) toggle.checked = true;
+
   if (incrementVariation) state.captionVariation += 1;
   else state.captionVariation = 0;
 
@@ -688,6 +698,7 @@ async function generateStoryPreview(incrementVariation = false) {
   btn.disabled = true;
   btn.textContent = "Writing...";
   try {
+    const mins = Math.min(5, Math.max(0.25, parseFloat($("timeLimitMinutesInput")?.value) || 0.5));
     const data = await safeFetchJson("/api/captions/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -695,6 +706,7 @@ async function generateStoryPreview(incrementVariation = false) {
         sample_caption: sample,
         person_name: $("personNameInput")?.value.trim() || "",
         song_title: state.selectedSong?.title || $("songSearchInput")?.value.trim() || "",
+        time_limit_minutes: mins,
         variation: state.captionVariation,
       }),
     });
@@ -736,6 +748,117 @@ function renderCaptionStoryEditor() {
     });
     list.appendChild(row);
   });
+}
+
+/* ---------------- Save Directly to iPhone Photos (Web Share API Level 2) ---------------- */
+
+async function saveActiveReelToPhotos() {
+  const job = state.jobs.find((j) => j.id === state.activeJobId);
+  if (!job || !job.result?.video_url) return;
+
+  const btn = $("savePhotosBtn");
+  const hint = $("savePhotosHint");
+  const filename = `${(job.title || job.id).replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40)}.mp4`;
+
+  // Helper to trigger native iOS Share Sheet ("Save Video" -> iPhone Photos Camera Roll)
+  const triggerShare = async (fileObj) => {
+    if (navigator.canShare && navigator.canShare({ files: [fileObj] })) {
+      await navigator.share({
+        files: [fileObj],
+        title: job.title || "BeatCut Reel",
+      });
+      if (hint) {
+        hint.textContent = "Opened iOS Share Sheet — tap 'Save Video' to save directly to Photos.";
+        hint.classList.remove("hidden");
+      }
+      btn.textContent = "Save to iPhone Photos";
+      return true;
+    }
+    return false;
+  };
+
+  // Fast path: already cached in memory -> invoke navigator.share synchronously in click gesture!
+  if (state.cachedVideoFiles[job.id]) {
+    try {
+      const shared = await triggerShare(state.cachedVideoFiles[job.id]);
+      if (shared) return;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    }
+  }
+
+  // Fetch MP4 blob with live percentage indicator
+  btn.disabled = true;
+  btn.textContent = "Loading video...";
+  if (hint) hint.classList.add("hidden");
+
+  try {
+    const res = await fetch(job.result.video_url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const total = parseInt(res.headers.get("content-length") || "0", 10);
+    let blob;
+    if (res.body && total > 0) {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        btn.textContent = `Preparing ${Math.min(99, Math.round((received / total) * 100))}%`;
+      }
+      blob = new Blob(chunks, { type: "video/mp4" });
+    } else {
+      blob = await res.blob();
+    }
+
+    const fileObj = new File([blob], filename, { type: "video/mp4" });
+    state.cachedVideoFiles[job.id] = fileObj;
+
+    // Try opening iOS Share Sheet immediately; if iOS expired the tap gesture during download,
+    // prompt a single instant tap (now cached in RAM -> opens Share Sheet in <1ms!)
+    if (navigator.canShare && navigator.canShare({ files: [fileObj] })) {
+      try {
+        await triggerShare(fileObj);
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          btn.textContent = "Save to iPhone Photos";
+          return;
+        }
+        btn.textContent = "Tap Again to Save to Photos";
+        if (hint) {
+          hint.textContent = "Video is ready in memory — tap once more to open 'Save Video' for iPhone Photos.";
+          hint.classList.remove("hidden");
+        }
+        return;
+      }
+    }
+
+    // Desktop fallback: trigger standard MP4 file download
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    btn.textContent = "Downloaded MP4";
+    if (hint) {
+      hint.textContent = "Desktop browser detected — downloaded MP4 directly. On iPhone Safari this opens Save Video to Photos.";
+      hint.classList.remove("hidden");
+    }
+  } catch (err) {
+    btn.textContent = "Save to iPhone Photos";
+    if (hint) {
+      hint.textContent = `Save failed (${err.message}). Use Download MP4 instead.`;
+      hint.classList.remove("hidden");
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* ---------------- Wire Event Listeners ---------------- */
@@ -793,10 +916,17 @@ document.addEventListener("DOMContentLoaded", () => {
   $("ytCookiesUpload")?.addEventListener("change", handleYtCookiesUpload);
   $("ytCookiesClearBtn")?.addEventListener("click", handleYtCookiesClear);
 
-  $("enableCaptionsToggle")?.addEventListener("change", (e) => {
-    const on = e.target.checked;
-    $("captionsBody")?.classList.toggle("hidden", !on);
-    $("captionsHint")?.classList.toggle("hidden", on);
+  // Story caption quick-tap presets & generation
+  document.querySelectorAll(".caption-preset-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("sampleCaptionInput").value = btn.dataset.sample || "";
+      generateStoryPreview(false);
+    });
+  });
+  $("sampleCaptionInput")?.addEventListener("input", () => {
+    if ($("sampleCaptionInput").value.trim() && $("enableCaptionsToggle")) {
+      $("enableCaptionsToggle").checked = true;
+    }
   });
   $("generateCaptionsBtn")?.addEventListener("click", () => generateStoryPreview(false));
   $("regenCaptionsBtn")?.addEventListener("click", () => generateStoryPreview(true));
@@ -807,7 +937,20 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Reel time limit minute chips
+  document.querySelectorAll(".time-preset-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if ($("timeLimitMinutesInput")) {
+        $("timeLimitMinutesInput").value = btn.dataset.mins || "0.5";
+      }
+      if ($("sampleCaptionInput")?.value.trim() && state.captionStory.length) {
+        generateStoryPreview(false);
+      }
+    });
+  });
+
   $("generateReelBtn").addEventListener("click", submitJob);
+  $("savePhotosBtn")?.addEventListener("click", saveActiveReelToPhotos);
 
   $("detailTabQueue").addEventListener("click", () => switchDetailTab("queue"));
   $("detailTabStoryboard").addEventListener("click", () => switchDetailTab("storyboard"));

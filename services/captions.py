@@ -292,35 +292,58 @@ def generate_story_captions(
     dur = float((beats_info or {}).get("duration") or 30.0)
     drops = sorted(float(d) for d in (beats_info or {}).get("drops", []) if 2.0 < float(d) < dur - 2.0)
 
-    # Compute 7 musically anchored time windows
-    d1 = drops[0] if len(drops) >= 1 else round(dur * 0.16, 2)
-    d2 = drops[-1] if len(drops) >= 2 and (drops[-1] - d1) >= 6.0 else round(dur * 0.58, 2)
-    pre_d1 = max(1.6, round(d1 - 1.5, 2))
-    mid_groove = round(d1 + (d2 - d1) * 0.44, 2)
-    breakdown = max(mid_groove + 2.2, round(d2 - 2.0, 2))
-    outro = max(d2 + 3.5, round(dur - 4.2, 2))
+    if dur <= 38.0:
+        d1 = drops[0] if len(drops) >= 1 else round(dur * 0.16, 2)
+        d2 = drops[-1] if len(drops) >= 2 and (drops[-1] - d1) >= 6.0 else round(dur * 0.58, 2)
+        pre_d1 = max(1.6, round(d1 - 1.5, 2))
+        mid_groove = round(d1 + (d2 - d1) * 0.44, 2)
+        breakdown = max(mid_groove + 2.2, round(d2 - 2.0, 2))
+        outro = max(d2 + 3.5, round(dur - 4.2, 2))
 
-    windows = [
-        (0.25, pre_d1 - 0.12, "Hook"),
-        (pre_d1, d1 - 0.08, "Build"),
-        (d1, mid_groove - 0.15, "Drop 1"),
-        (mid_groove, breakdown - 0.15, "Groove"),
-        (breakdown, d2 - 0.10, "Pause"),
-        (d2, outro - 0.15, "Drop 2"),
-        (outro, max(outro + 1.8, dur - 0.45), "Finale"),
-    ]
+        windows = [
+            (0.25, pre_d1 - 0.12, "Hook"),
+            (pre_d1, d1 - 0.08, "Build"),
+            (d1, mid_groove - 0.15, "Drop 1"),
+            (mid_groove, breakdown - 0.15, "Groove"),
+            (breakdown, d2 - 0.10, "Pause"),
+            (d2, outro - 0.15, "Drop 2"),
+            (outro, max(outro + 1.8, dur - 0.45), "Finale"),
+        ]
+    else:
+        # Multi-minute reel: pace one continuous caption beat every ~5.5s, anchored near drops
+        n_segs = max(8, min(20, int(round(dur / 5.5))))
+        seg_len = (dur - 0.8) / n_segs
+        windows = []
+        for idx in range(n_segs):
+            ts = round(0.3 + idx * seg_len, 2)
+            te = round(min(dur - 0.35, ts + seg_len - 0.18), 2)
+            if idx == 0:
+                label = "Hook"
+            elif idx == n_segs - 1:
+                label = "Finale"
+            elif any(abs(d - ts) <= seg_len * 0.55 for d in drops):
+                label = f"Drop {idx}"
+            else:
+                label = f"Part {idx + 1}"
+            windows.append((ts, te, label))
 
     llm_lines = _try_llm_story(sample, style, len(windows), person_name, song_title)
     if llm_lines and len(llm_lines) == len(windows):
         lines = llm_lines
     else:
         arcs = STORY_ARCS.get(style["tone"], STORY_ARCS["cinematic"])
-        arc = arcs[variation % len(arcs)]
-        raw_lines = [sample] + list(arc)
+        # Chain variations for multi-minute stories so lines stay varied and continuous
+        combined_arc: list[str] = []
+        for v in range(len(arcs)):
+            combined_arc.extend(arcs[(variation + v) % len(arcs)])
+        raw_lines = [sample]
+        while len(raw_lines) < len(windows):
+            raw_lines.extend(combined_arc)
+        raw_lines = raw_lines[: len(windows)]
+
         lines = [sample]
         emojis = style["emojis"]
         for i, line in enumerate(raw_lines[1:], start=1):
-            # Subtle subject/song weaving on key beats if provided
             txt = line
             if i == 2 and song_title and len(song_title) <= 18 and "soundtrack" in txt.lower():
                 txt = txt.replace("soundtrack", song_title).replace("Soundtrack", song_title)
@@ -329,9 +352,9 @@ def generate_story_captions(
 
             txt = _apply_casing(txt, style["casing"])
             if style["has_bang"] and not txt.endswith(("!", "?", "...")):
-                if i in (2, 5):
+                if i % 3 == 2:
                     txt = txt + "!"
-            if emojis and i in (2, 5, 6):
+            if emojis and (i % 3 == 2 or i == len(windows) - 1):
                 em = emojis[(i + variation) % len(emojis)]
                 if em not in txt:
                     txt = f"{txt} {em}"

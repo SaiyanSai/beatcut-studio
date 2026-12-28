@@ -142,10 +142,17 @@
           </label>
         </div>
 
-        <div id="captionsBody" class="captions-body hidden">
+        <div id="captionsBody" class="captions-body">
           <div class="input-row">
             <input id="sampleCaptionInput" type="text" placeholder="Sample caption (e.g. Wait till the beat drops... she owns every frame ✨)" />
             <button id="generateCaptionsBtn" class="btn" type="button">Generate Story</button>
+          </div>
+
+          <div class="chip-row" aria-label="Sample caption tones" style="margin-top:0;">
+            <button class="chip caption-preset-chip" type="button" data-sample="Wait till the beat drops... she owns every single frame ✨">Hype · Wait till the drop</button>
+            <button class="chip caption-preset-chip" type="button" data-sample="pov: you can't stop replaying this edit">POV · Lowercase</button>
+            <button class="chip caption-preset-chip" type="button" data-sample="Semma mass entry incoming macha 🔥">Tanglish · Mass</button>
+            <button class="chip caption-preset-chip" type="button" data-sample="Golden light and effortless grace in every turn">Cinematic · Soft</button>
           </div>
 
           <div class="caption-meta-row">
@@ -165,17 +172,14 @@
 
           <div id="captionStoryList" class="caption-story-list hidden"></div>
         </div>
-        <div id="captionsHint" class="helper-note">
-          Enable to enter a sample caption and automatically generate a continuous multi-beat caption story matching its exact tone, casing, and vibe.
-        </div>
       </section>
 
-      <!-- 04 Face Lock, Rhythm & Resilience -->
+      <!-- 04 Face Lock, Time Limit, Rhythm & Resilience -->
       <section class="panel" aria-labelledby="sec-settings">
         <div class="section-header">
           <div class="section-title">
             <span class="step-num">04</span>
-            <h2 id="sec-settings">Face Lock, Rhythm &amp; Rate-Limit Guard</h2>
+            <h2 id="sec-settings">Time Limit, Face Lock &amp; Rhythm</h2>
           </div>
         </div>
 
@@ -188,6 +192,17 @@
         </label>
 
         <div class="settings-grid" style="margin-top:14px;">
+          <div class="field">
+            <label for="timeLimitMinutesInput">Reel Time Limit (minutes)</label>
+            <input id="timeLimitMinutesInput" type="number" min="0.25" max="5" step="0.25" value="0.5" />
+            <div class="chip-row" style="margin-top:7px;" aria-label="Quick time limits">
+              <button class="chip time-preset-chip" type="button" data-mins="0.5">0.5m (30s)</button>
+              <button class="chip time-preset-chip" type="button" data-mins="1">1 min</button>
+              <button class="chip time-preset-chip" type="button" data-mins="1.5">1.5 min</button>
+              <button class="chip time-preset-chip" type="button" data-mins="2">2 min</button>
+              <button class="chip time-preset-chip" type="button" data-mins="3">3 min</button>
+            </div>
+          </div>
           <div class="field">
             <label for="reelTitleInput">Project Title (optional)</label>
             <input id="reelTitleInput" type="text" placeholder="Auto-generated from person &amp; song" />
@@ -208,7 +223,7 @@
               <option value="natural">Natural (Unaltered Color)</option>
             </select>
           </div>
-          <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;grid-column:1 / -1;">
             <div>
               <label for="paceSecondsInput">IG Cooldown (sec)</label>
               <input id="paceSecondsInput" type="number" min="2" max="30" value="10" />
@@ -248,7 +263,7 @@
 
         <!-- 9:16 Preview / Progress Stage -->
         <div class="video-shell">
-          <video id="reelPlayer" controls playsinline class="hidden"></video>
+          <video id="reelPlayer" controls playsinline webkit-playsinline class="hidden"></video>
           <div id="progressOverlay" class="progress-overlay">
             <div id="progressStageLabel" class="progress-stage">STANDBY</div>
             <div id="progressPct" class="progress-pct">0%</div>
@@ -259,9 +274,11 @@
         </div>
 
         <div id="videoActions" class="action-row hidden">
-          <a id="downloadReelLink" class="btn btn-primary btn-sm" download>Download MP4</a>
-          <button id="viewStoryboardJumpBtn" class="btn btn-sm" type="button">Inspect Storyboard</button>
+          <button id="savePhotosBtn" class="btn btn-primary btn-sm" type="button">Save to iPhone Photos</button>
+          <a id="downloadReelLink" class="btn btn-sm" download>Download MP4</a>
+          <button id="viewStoryboardJumpBtn" class="btn btn-sm" type="button">Storyboard</button>
         </div>
+        <div id="savePhotosHint" class="helper-note hidden" style="text-align:center;margin:-6px 0 12px;"></div>
 
         <!-- Metrics Strip -->
         <div class="metrics-row">

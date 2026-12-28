@@ -25,6 +25,7 @@ from services.music import (
     CURATED_TAMIL_PICKS,
     analyze_beats,
     download_song_to_wav,
+    prepare_audio_for_duration,
     search_songs,
     transcode_uploaded_audio,
 )
@@ -174,6 +175,7 @@ class GenerateCaptionsRequest(BaseModel):
     song_title: str = ""
     variation: int = 0
     duration: float = 30.0
+    time_limit_minutes: float | None = Field(default=None, ge=0.15, le=5.0)
     drops: list[float] = Field(default_factory=list)
 
 
@@ -190,6 +192,7 @@ class CreateJobRequest(BaseModel):
     person_name: str = ""
     platforms: list[str] = Field(default_factory=lambda: ["instagram", "youtube"])
     max_items: int = Field(default=12, ge=2, le=24)
+    time_limit_minutes: float = Field(default=0.5, ge=0.15, le=5.0)
     pacing: str = "dynamic"
     grade: str = "cinematic"
     pace_seconds: int = Field(default=10, ge=2, le=30)
@@ -248,6 +251,11 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
             _update_job(job, song=song_meta)
             _log_job(job, "info", f"Downloading audio track ({song_meta['title']})...")
             wav_path = download_song_to_wav(preview_url, AUDIO_CACHE, song_meta["title"] or "song")
+
+        # Apply configured reel time limit (in minutes -> seconds) via trim or seamless crossfade loop
+        target_seconds = round(float(req.time_limit_minutes) * 60.0, 2)
+        _log_job(job, "info", f"Preparing soundtrack for {req.time_limit_minutes:g} min ({target_seconds:.0f}s) time limit...")
+        wav_path = prepare_audio_for_duration(wav_path, target_seconds, jdir)
 
         # 2. Beat & drop analysis
         _update_job(job, stage="analyzing_beats", progress=14.0)
@@ -595,7 +603,8 @@ def api_generate_captions(req: GenerateCaptionsRequest) -> dict[str, Any]:
     sample = req.sample_caption.strip()
     if not sample:
         raise HTTPException(status_code=400, detail="Please enter a sample caption first.")
-    beats_stub = {"duration": req.duration, "drops": req.drops}
+    dur = round(float(req.time_limit_minutes) * 60.0, 2) if req.time_limit_minutes else req.duration
+    beats_stub = {"duration": dur, "drops": req.drops}
     return generate_story_captions(
         sample_caption=sample,
         beats_info=beats_stub,
