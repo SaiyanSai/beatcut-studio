@@ -281,6 +281,7 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                 song_title=song_meta["title"] or req.song_query.strip(),
                 song_album=song_meta["album"],
                 song_artist=song_meta["artist"],
+                cookies_file=cookies_file,
             )
             if dl_note:
                 _log_job(job, "ok", dl_note)
