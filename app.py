@@ -272,9 +272,18 @@ def _run_pipeline(job_id: str, req: CreateJobRequest) -> None:
                 _log_job(job, "ok", f"Selected track: {top['title']} — {top['artist']}" + (f" ({dur_lbl})" if dur_lbl else ""))
 
             _update_job(job, song=song_meta)
-            label_q = f"{song_meta['title']} {song_meta['artist']}".strip() or req.song_query.strip() or "song"
-            _log_job(job, "info", f"Downloading original full audio track ({song_meta['title'] or label_q})...")
-            wav_path = download_song_to_wav(preview_url, AUDIO_CACHE, label_q, full_url=full_url)
+            _log_job(job, "info", f"Downloading audio for '{song_meta['title'] or req.song_query.strip()}'...")
+            wav_path, dl_note = download_song_to_wav(
+                preview_url,
+                AUDIO_CACHE,
+                song_meta["title"] or req.song_query.strip() or "song",
+                full_url=full_url,
+                song_title=song_meta["title"] or req.song_query.strip(),
+                song_album=song_meta["album"],
+                song_artist=song_meta["artist"],
+            )
+            if dl_note:
+                _log_job(job, "ok", dl_note)
 
         # Apply configured reel time limit (trim only — NEVER loop or extend the original song)
         target_seconds = round(float(req.time_limit_minutes) * 60.0, 2)
@@ -617,6 +626,11 @@ def api_curated_songs() -> dict[str, Any]:
     return {"picks": CURATED_TAMIL_PICKS}
 
 
+class SongSearchRequest(BaseModel):
+    q: str
+    limit: int = Field(default=8, ge=1, le=15)
+
+
 @app.get("/api/songs/search")
 def api_search_songs(q: str = Query(..., min_length=1), limit: int = Query(8, ge=1, le=15)) -> dict[str, Any]:
     try:
@@ -624,6 +638,15 @@ def api_search_songs(q: str = Query(..., min_length=1), limit: int = Query(8, ge
         return {"query": q, "results": songs}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Song search failed: {exc}")
+
+
+@app.post("/api/songs/search/start")
+def api_search_songs_start(req: SongSearchRequest) -> dict[str, Any]:
+    q = req.q.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Enter a song name to search.")
+    task_id = _spawn_async_task(lambda: {"query": q, "results": search_songs(q, country="IN", limit=req.limit)})
+    return {"task_id": task_id, "status": "running"}
 
 
 @app.post("/api/songs/upload")

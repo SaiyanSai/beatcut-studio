@@ -87,7 +87,7 @@ async function runSongSearch(query, autoSelectFirst = false) {
   btn.disabled = true;
   btn.textContent = "Searching...";
   try {
-    const data = await safeFetchJson(`/api/songs/search?q=${encodeURIComponent(q)}&limit=8`);
+    const data = await runAsyncApiTask("/api/songs/search/start", { q, limit: 8 });
     renderSongResults(data.results || []);
     if (autoSelectFirst && data.results && data.results.length > 0) {
       selectSong(data.results[0]);

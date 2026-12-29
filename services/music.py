@@ -1,12 +1,14 @@
-"""Music search (full-length tracks via JioSaavn + Apple Music fallback), download, and librosa HPSS beat/drop detection."""
+"""Music search (full-length tracks via JioSaavn + Apple Music fallback), verified download, and librosa beat detection."""
 from __future__ import annotations
 
+import difflib
 import glob
 import hashlib
 import html
 import json
 import os
 import random
+import re
 import subprocess
 import tempfile
 import time
@@ -37,7 +39,45 @@ CURATED_TAMIL_PICKS = [
 ]
 
 
-def _http_get_with_retry(url: str, max_retries: int = 4, timeout: int = 20) -> bytes:
+def _clean_music_label(text: str) -> str:
+    """Strip soundtrack/EP/From boilerplate for clean title/album comparison."""
+    s = html.unescape(text or "")
+    s = re.sub(r"\((?:from|original motion picture|tamil|hindi|telugu|malayalam|single|ep)[^)]*\)", " ", s, flags=re.I)
+    s = re.sub(r"-\s*(?:ep|single|original motion picture soundtrack)\b.*", " ", s, flags=re.I)
+    s = re.sub(r"[^a-zA-Z0-9\s]", " ", s).lower()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _phonetic_norm(text: str) -> str:
+    """Collapse common Tamil/Indian English transliteration variants (th/d, aa/a, ee/i, oo/u)."""
+    s = _clean_music_label(text)
+    s = s.replace("th", "d").replace("dh", "d").replace("kh", "k").replace("gh", "g").replace("ph", "f")
+    s = re.sub(r"aa+", "a", s)
+    s = re.sub(r"ee+", "i", s)
+    s = re.sub(r"oo+", "u", s)
+    s = re.sub(r"([a-z])\1+", r"\1", s)
+    return s
+
+
+def _title_similarity(expected: str, candidate: str) -> float:
+    a = _clean_music_label(expected)
+    b = _clean_music_label(candidate)
+    if not a or not b:
+        return 0.0
+    raw_sim = difflib.SequenceMatcher(None, a, b).ratio()
+    phon_sim = difflib.SequenceMatcher(None, _phonetic_norm(expected), _phonetic_norm(candidate)).ratio()
+    return max(raw_sim, phon_sim)
+
+
+def _token_overlap(a: str, b: str) -> float:
+    ta = {t for t in _clean_music_label(a).split() if len(t) >= 3}
+    tb = {t for t in _clean_music_label(b).split() if len(t) >= 3}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
+
+
+def _http_get_with_retry(url: str, max_retries: int = 3, timeout: int = 12) -> bytes:
     last_err: Exception | None = None
     for attempt in range(1, max_retries + 1):
         req = urllib.request.Request(url, headers=HEADERS)
@@ -46,20 +86,21 @@ def _http_get_with_retry(url: str, max_retries: int = 4, timeout: int = 20) -> b
                 return resp.read()
         except urllib.error.HTTPError as exc:
             last_err = exc
-            if exc.code in (429, 500, 502, 503, 504):
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
                 ra = exc.headers.get("Retry-After") if exc.headers else None
-                wait = int(ra) + 1 if (ra and ra.isdigit()) else (2.5 * (2 ** (attempt - 1)) + random.uniform(0.2, 1.0))
-                time.sleep(min(wait, 30.0))
+                wait = int(ra) + 1 if (ra and ra.isdigit()) else (1.5 * attempt + random.uniform(0.2, 0.7))
+                time.sleep(min(wait, 10.0))
                 continue
             raise
         except Exception as exc:
             last_err = exc
-            time.sleep(1.5 * attempt)
+            if attempt < max_retries:
+                time.sleep(0.8 * attempt)
     raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts: {last_err}")
 
 
 def _search_jiosaavn_songs(query: str, limit: int = 8) -> list[dict[str, Any]]:
-    """Search full-length official tracks on JioSaavn (3-5 min studio tracks, strong Tamil/Indian & global catalog)."""
+    """Search full-length official tracks on JioSaavn (3-5 min studio tracks)."""
     params = urllib.parse.urlencode({
         "__call": "search.getResults",
         "_format": "json",
@@ -73,7 +114,7 @@ def _search_jiosaavn_songs(query: str, limit: int = 8) -> list[dict[str, Any]]:
     })
     url = f"https://www.jiosaavn.com/api.php?{params}"
     try:
-        raw = _http_get_with_retry(url, max_retries=2, timeout=10)
+        raw = _http_get_with_retry(url, max_retries=1, timeout=6)
         data = json.loads(raw.decode("utf-8", errors="ignore"))
     except Exception:
         return []
@@ -118,11 +159,11 @@ def _search_jiosaavn_songs(query: str, limit: int = 8) -> list[dict[str, Any]]:
 
 
 def _search_itunes_songs(query: str, country: str = "IN", limit: int = 8) -> list[dict[str, Any]]:
-    """Fallback search via Apple iTunes Search API (30s previews)."""
+    """Search Apple iTunes catalog (fast single-region primary, US fallback only if empty)."""
     seen_ids: set[int] = set()
     results: list[dict[str, Any]] = []
     for region in (country, "US"):
-        if len(results) >= limit:
+        if results and region != country:
             break
         params = urllib.parse.urlencode({
             "term": query,
@@ -132,7 +173,7 @@ def _search_itunes_songs(query: str, country: str = "IN", limit: int = 8) -> lis
         })
         url = f"https://itunes.apple.com/search?{params}"
         try:
-            raw = _http_get_with_retry(url, max_retries=2, timeout=10)
+            raw = _http_get_with_retry(url, max_retries=1, timeout=6)
             data = json.loads(raw.decode("utf-8", errors="ignore"))
         except Exception:
             continue
@@ -162,18 +203,75 @@ def _search_itunes_songs(query: str, country: str = "IN", limit: int = 8) -> lis
     return results
 
 
+def find_verified_jiosaavn_match(
+    title: str,
+    album: str = "",
+    artist: str = "",
+) -> dict[str, Any] | None:
+    """
+    Find a STRICTLY verified full-length JioSaavn match for an iTunes track.
+    Prevents fuzzy mismatches (e.g. 'Villathi Villain Mano & Malathi' matching unrelated 'Malathi').
+    """
+    clean_title = _clean_music_label(title)
+    clean_album = _clean_music_label(album)
+    if not clean_title:
+        return None
+
+    queries: list[str] = []
+    if clean_album and clean_album != clean_title:
+        queries.append(f"{clean_title} {clean_album}")
+    queries.append(clean_title)
+
+    best_score = 0.0
+    best_match: dict[str, Any] | None = None
+
+    for q in queries:
+        candidates = _search_jiosaavn_songs(q, limit=6)
+        for cand in candidates:
+            t_sim = _title_similarity(title, cand["title"])
+            alb_ov = _token_overlap(album, cand["album"]) if album else 0.0
+            art_ov = _token_overlap(artist, cand["artist"]) if artist else 0.0
+
+            # Strict gate: title MUST genuinely match (handles Villathi/Villadi transliteration ~0.87,
+            # while rejecting unrelated tracks like 'Malathi' ~0.43!)
+            if t_sim < 0.72 and not (t_sim >= 0.62 and (alb_ov >= 0.5 or art_ov >= 0.5)):
+                continue
+
+            score = t_sim * 2.0 + alb_ov * 0.6 + art_ov * 0.4
+            if score > best_score:
+                best_score = score
+                best_match = cand
+        if best_match and best_score >= 1.8:
+            break
+
+    return best_match
+
+
 def search_songs(query: str, country: str = "IN", limit: int = 8) -> list[dict[str, Any]]:
-    """Search full-length tracks on JioSaavn first, topping up with Apple iTunes if needed."""
+    """Search full-length tracks on JioSaavn first, topping up with Apple iTunes (with verified full-track matching)."""
     q = query.strip()
     if not q:
         return []
 
     results = _search_jiosaavn_songs(q, limit=limit)
     if len(results) < limit:
-        existing_titles = {r["title"].lower() for r in results}
-        for it in _search_itunes_songs(q, country=country, limit=limit):
-            if it["title"].lower() not in existing_titles:
-                results.append(it)
+        existing_norm = {_phonetic_norm(r["title"]) for r in results}
+        itunes_rows = _search_itunes_songs(q, country=country, limit=limit)
+        for idx, it in enumerate(itunes_rows):
+            norm_t = _phonetic_norm(it["title"])
+            if norm_t in existing_norm:
+                continue
+            # For top 2 iTunes results when JioSaavn had few/no hits, try strict album-aware match
+            if idx < 2 and len(results) < 3:
+                verified = find_verified_jiosaavn_match(it["title"], it.get("album", ""), it.get("artist", ""))
+                if verified and _phonetic_norm(verified["title"]) not in existing_norm:
+                    existing_norm.add(_phonetic_norm(verified["title"]))
+                    results.append(verified)
+                    if len(results) >= limit:
+                        break
+                    continue
+            existing_norm.add(norm_t)
+            results.append(it)
             if len(results) >= limit:
                 break
     return results[:limit]
@@ -214,46 +312,51 @@ def download_song_to_wav(
     cache_dir: str,
     track_label: str = "track",
     full_url: str = "",
-) -> str:
+    song_title: str = "",
+    song_album: str = "",
+    song_artist: str = "",
+) -> tuple[str, str]:
     """
-    Download the full original song when available (JioSaavn full_url, or auto-upgrading a
-    preview-only track by searching JioSaavn), then transcode to clean 44.1kHz stereo WAV.
+    Download the exact selected song (preferring verified full JioSaavn track, never silently
+    swapping to an unrelated song). Returns (wav_path, description_note).
     """
     os.makedirs(cache_dir, exist_ok=True)
     resolved_full = full_url.strip()
+    note = ""
 
-    # If the URL itself is a JioSaavn page URL, treat it as full_url
     if not resolved_full and "jiosaavn.com/song/" in (preview_url or ""):
         resolved_full = preview_url.strip()
 
-    # Auto-upgrade preview-only selections to full JioSaavn studio track when possible
-    if not resolved_full and track_label and track_label != "track":
-        js_matches = _search_jiosaavn_songs(track_label, limit=1)
-        if js_matches and js_matches[0].get("full_url"):
-            resolved_full = js_matches[0]["full_url"]
+    # If user picked a preview-only iTunes card, attempt STRICTLY VERIFIED full-song upgrade
+    if not resolved_full and (song_title or track_label):
+        verified = find_verified_jiosaavn_match(song_title or track_label, song_album, song_artist)
+        if verified and verified.get("full_url"):
+            resolved_full = verified["full_url"]
+            dur_s = int(round((verified.get("duration_ms") or 0) / 1000))
+            note = f"Matched full track: {verified['title']} — {verified['artist']} ({dur_s // 60}:{dur_s % 60:02d})"
 
     key_src = resolved_full or preview_url
     digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:12]
-    safe_slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in track_label.lower())[:28].strip("_") or "song"
+    safe_slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in (song_title or track_label).lower())[:28].strip("_") or "song"
     wav_path = os.path.join(cache_dir, f"{safe_slug}_{digest}.wav")
 
     if os.path.exists(wav_path) and os.path.getsize(wav_path) > 50_000:
-        return wav_path
+        return wav_path, note or "Loaded exact cached track"
 
-    # 1. Prefer full-length track download via yt-dlp (JioSaavn)
+    # 1. Prefer verified full-length track download via yt-dlp (JioSaavn)
     if resolved_full:
         try:
             if _download_full_via_ytdlp(resolved_full, wav_path):
-                return wav_path
+                return wav_path, note or "Downloaded full studio track"
         except Exception:
             pass
 
-    # 2. Fallback to direct audio URL download (preview_url)
+    # 2. Fallback to exact direct audio URL (preview_url) — NEVER substitute an unverified song!
     if not preview_url:
-        raise RuntimeError(f"Could not download audio for '{track_label}'.")
+        raise RuntimeError(f"Could not download audio for '{song_title or track_label}'.")
 
     raw_path = os.path.join(cache_dir, f"{safe_slug}_{digest}.m4a")
-    data = _http_get_with_retry(preview_url, max_retries=4, timeout=30)
+    data = _http_get_with_retry(preview_url, max_retries=3, timeout=25)
     with open(raw_path, "wb") as f:
         f.write(data)
 
@@ -266,7 +369,7 @@ def download_song_to_wav(
         ],
         check=True,
     )
-    return wav_path
+    return wav_path, "Downloaded exact selected preview track (no full-length match verified)"
 
 
 def transcode_uploaded_audio(src_path: str, cache_dir: str, max_duration: float = 360.0) -> str:
