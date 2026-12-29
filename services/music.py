@@ -415,8 +415,7 @@ def _search_and_download_ytdlp_fallback(
     if proc.returncode != 0 or not proc.stdout.strip():
         return False, ""
 
-    best_score = 0.0
-    best_entry: dict[str, Any] | None = None
+    scored: list[tuple[float, dict[str, Any]]] = []
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -442,19 +441,17 @@ def _search_and_download_ytdlp_fallback(
         if t_sim < 0.65:
             continue
         score = t_sim * 2.0 + ctx_ov * 0.5 - pen
-        if score > best_score:
-            best_score = score
-            best_entry = entry
+        if score >= 1.25:
+            scored.append((score, entry))
 
-    if not best_entry or best_score < 1.25:
-        return False, ""
-
-    target_url = str(best_entry.get("webpage_url") or best_entry.get("url"))
-    ok, _ = _download_url_via_ytdlp(target_url, wav_path, cookies_file=cookies_file)
-    if ok:
-        dur_s = int(round(float(best_entry.get("duration") or 0)))
-        dur_lbl = f" ({dur_s // 60}:{dur_s % 60:02d})" if dur_s else ""
-        return True, f"Downloaded full track via {source_name}: {best_entry.get('title', song_title)}{dur_lbl}"
+    scored.sort(key=lambda x: x[0], reverse=True)
+    for _, entry in scored[:3]:
+        target_url = str(entry.get("webpage_url") or entry.get("url"))
+        ok, _ = _download_url_via_ytdlp(target_url, wav_path, cookies_file=cookies_file)
+        if ok:
+            dur_s = int(round(float(entry.get("duration") or 0)))
+            dur_lbl = f" ({dur_s // 60}:{dur_s % 60:02d})" if dur_s else ""
+            return True, f"Downloaded full track via {source_name}: {entry.get('title', song_title)}{dur_lbl}"
     return False, ""
 
 
